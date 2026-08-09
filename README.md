@@ -2,11 +2,12 @@
 
 A small coding agent written in Go.
 
-This repo builds two binaries:
+This repo builds these binaries:
 
 - `fritz` — CLI agent
 - `fritz-telegram` — Telegram gateway for `fritz`
 - `fritz-slack` — Slack Socket Mode gateway for `fritz`
+- `fritz-codex-telegram` — Python Telegram gateway backed by the Codex SDK
 
 ## Quick start
 
@@ -14,6 +15,7 @@ This repo builds two binaries:
 nix run github:denismaciel/fritz -- --help
 nix run github:denismaciel/fritz#fritz-telegram -- --help
 nix run github:denismaciel/fritz#fritz-slack -- --help
+nix run github:denismaciel/fritz#fritz-codex-telegram
 ```
 
 Or install locally:
@@ -28,6 +30,49 @@ make install
 nix develop
 make test
 make build
+uv run pytest
+```
+
+Run a real SDK smoke test with the same Codex home used by the CLI:
+
+```sh
+FRITZ_WORKSPACE=/home/denis/fritz \
+CODEX_HOME=/home/denis/.codex \
+FRITZ_CODEX_BIN=/path/to/codex \
+fritz-codex-smoke
+```
+
+The gateway starts and resumes persistent Codex threads under `CODEX_HOME`.
+Production settings on Cata are:
+
+```sh
+FRITZ_WORKSPACE=/home/denis/fritz
+CODEX_HOME=/home/denis/.codex
+FRITZ_CODEX_BIN=/etc/profiles/per-user/denis/bin/codex
+FRITZ_MODEL=gpt-5.6-sol
+FRITZ_REASONING_EFFORT=high
+```
+
+Codex turns use `danger-full-access` and approval mode `never`. `/thread` returns
+the thread ID and a fully qualified `codex resume` command, allowing the Telegram
+conversation to be continued in the interactive CLI. Telegram offsets,
+allowlists, pairings, and group context reuse the existing Go gateway state.
+
+For the NixOS service, select the Codex package and put the Codex binary on the
+service path explicitly:
+
+```nix
+services.fritzTelegram = {
+  package = inputs.fritz.packages.${pkgs.stdenv.hostPlatform.system}.fritz-codex-telegram;
+  extraPackages = [ inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.codex ];
+  extraEnvironment = {
+    CODEX_HOME = "/home/denis/.codex";
+    FRITZ_CODEX_BIN = "${inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.codex}/bin/codex";
+    FRITZ_MODEL = "gpt-5.6-sol";
+    FRITZ_REASONING_EFFORT = "high";
+    FRITZ_WORKSPACE = "/home/denis/fritz";
+  };
+};
 ```
 
 ## Usage

@@ -7,4 +7,7 @@ coverage.out
 fritz-bash-*
 __pycache__/
 *.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
 fritz
