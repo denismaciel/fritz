@@ -31,10 +31,9 @@
             subPackage = "cmd/fritz-slack";
             mainProgram = "fritz-slack";
           };
-          fritz-codex-telegram = pkgs.callPackage ./codex-telegram-package.nix { };
         in
         {
-          inherit fritz fritz-telegram fritz-slack fritz-codex-telegram;
+          inherit fritz fritz-telegram fritz-slack;
           default = fritz;
         }
       );
@@ -52,10 +51,6 @@
           type = "app";
           program = "${self.packages.${system}.fritz-slack}/bin/fritz-slack";
         };
-        fritz-codex-telegram = {
-          type = "app";
-          program = "${self.packages.${system}.fritz-codex-telegram}/bin/fritz-codex-telegram";
-        };
         default = self.apps.${system}.fritz;
       });
 
@@ -72,10 +67,7 @@
               gopls
               gotools
               pkg-config
-              python313
-              ruff
               sqlite
-              uv
             ];
 
             CGO_ENABLED = "1";
