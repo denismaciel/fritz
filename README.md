@@ -1,14 +1,16 @@
 # fritz
 
-A small coding agent written in Go.
+A small, self-contained coding agent written in Go, with an interactive terminal UI, HTTP streaming server, and native Telegram and Slack gateways.
 
-This repo builds two binaries:
+This repository builds three binaries:
 
-- `fritz` — CLI agent
-- `fritz-telegram` — Telegram gateway for `fritz`
-- `fritz-slack` — Slack Socket Mode gateway for `fritz`
+- `fritz` — CLI agent, interactive terminal UI, and HTTP server
+- `fritz-telegram` — Telegram bot gateway
+- `fritz-slack` — Slack Socket Mode gateway
 
-## Quick start
+## Install
+
+Run directly with Nix:
 
 ```sh
 nix run github:denismaciel/fritz -- --help
@@ -16,75 +18,86 @@ nix run github:denismaciel/fritz#fritz-telegram -- --help
 nix run github:denismaciel/fritz#fritz-slack -- --help
 ```
 
-Or install locally:
+Or build and install locally from a checkout (requires Go 1.25+ and a C compiler for SQLite):
 
 ```sh
-make install
+make install   # installs bin/fritz to ~/.local/bin (override with PREFIX=...)
 ```
 
-## Development
+## Quick start
+
+Configure a model provider — Gemini (default) via `GEMINI_API_KEY`, or OpenAI Codex via subscription OAuth (`fritz auth login openai-codex`):
 
 ```sh
-nix develop
-make test
-make build
+export GEMINI_API_KEY="..."
+fritz doctor                    # verify provider, model, and session paths
+fritz run "summarize README.md" # one-shot prompt
+fritz chat                      # interactive terminal UI (or line mode when piped)
 ```
 
 ## Usage
 
+### Agent CLI (`fritz`)
+
 ```sh
-fritz --help
-fritz doctor
-fritz run "hi"
-fritz chat
-fritz-telegram --help
-fritz-slack --help
+fritz doctor                      # check provider, model, auth, and session config
+fritz run "<prompt>"              # run one prompt and stream output
+fritz chat                        # interactive session (TUI on TTY)
+fritz --continue chat             # resume the previous session
+fritz serve --listen :8080        # start the AG-UI HTTP streaming server
+fritz attach [run-id]             # attach to a running gateway/observe session
+fritz auth login openai-codex     # OAuth login for OpenAI Codex
+fritz auth status [provider]      # inspect stored credentials
+fritz auth logout openai-codex    # remove stored credentials
 ```
 
-## Config
+Session flags: `--continue` / `-c`, `--session <path>`, `--fork <path>`, `--new-session`, `--no-session`.
+Common config flags: `--provider <gemini|openai-codex>`, `--model <id>`, `--config <path>`, `--command-timeout <duration>`, `--skill <path>`, `--no-skills`. Run `fritz --help` for the full flag list.
 
-Configuration is loaded from, in order:
+### Telegram gateway (`fritz-telegram`)
 
-- `.fritz/config.json`
-- environment variables
-- command-line flags
+Requires `TELEGRAM_BOT_TOKEN` (optional `FRITZ_TELEGRAM_ALLOWED_USERS`, `FRITZ_TELEGRAM_PAIRING_TOKEN`, `FRITZ_TELEGRAM_ENDPOINT`, `FRITZ_TRAINING_DB`):
 
-Infra outside this repo: NixOS services, Telegram secrets, and host-specific config.
+```sh
+fritz-telegram --help
+fritz-telegram
+```
 
-## Slack gateway
+- Supports `--poll-once` for single-poll testing and `/clear` to reset a chat session.
+- Setting `FRITZ_TRAINING_DB` (or `telegram.trainingDbPath` in config) enables model-free `/training` (`/training today`) and `/training week` (`/training_week`) commands backed by a training SQLite database, registered in the bot's Telegram command menu on startup.
 
-`fritz-slack` is the native Slack transport. It uses Slack Socket Mode and the Slack Web API directly instead of a separate Slack-side wrapper.
+### Slack gateway (`fritz-slack`)
 
-Required env/config:
-
-- `SLACK_BOT_TOKEN`
-- `SLACK_APP_TOKEN`
-- optional `FRITZ_SLACK_ENDPOINT`
-- optional `FRITZ_SLACK_ALLOWED_USERS`
-- optional `FRITZ_SLACK_ALLOWED_CHANNELS`
-- optional `FRITZ_SLACK_ASSISTANT_ENABLED`
-
-Typical local run:
+Native Slack Socket Mode + Web API gateway. Requires `SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN` (optional `FRITZ_SLACK_ENDPOINT`, `FRITZ_SLACK_ALLOWED_USERS`, `FRITZ_SLACK_ALLOWED_CHANNELS`, `FRITZ_SLACK_ASSISTANT_ENABLED`):
 
 ```sh
 fritz-slack --help
 fritz-slack
 ```
 
-Current behavior:
+Features:
 
-- native DM + thread routing through Fritz ingress/session state
-- assistant thread context persistence and assistant API calls
-- streamed Slack replies via `chat.startStream` / `chat.appendStream` / `chat.stopStream`
-- run-scoped file upload via Slack external upload APIs
-- native `/clear` session reset
+- Direct-message and thread routing through Fritz ingress/session state
+- Assistant thread context persistence and streamed replies (`chat.startStream` / `chat.appendStream` / `chat.stopStream`)
+- Run-scoped file uploads via Slack external upload APIs
+- Native `/clear` session reset
 
-## Telegram training plan command
+## Configuration
 
-Set `FRITZ_TRAINING_DB` (or `telegram.trainingDbPath` in config) to a Fritz
-training SQLite database. Authorized users then get native, model-free commands:
+Settings load in increasing precedence:
 
-- `/training` or `/training today` — today's workout, including structured steps
-- `/training week` or `/training_week` — the current Monday-Sunday plan
+1. Built-in defaults (provider `gemini`, model `gemini-3-flash-preview`; or `gpt-5.4-high-reasoning` for `openai-codex`)
+2. Global config (`$XDG_CONFIG_HOME/fritz/config.json` or `~/.config/fritz/config.json`)
+3. Project config (`.fritz/config.json`, or `--config <path>`)
+4. Environment variables (`GEMINI_API_KEY`, `FRITZ_PROVIDER`, `FRITZ_MODEL`, etc.)
+5. Command-line flags
 
-The gateway registers these commands in the bot's Telegram command menu at startup.
+See [docs/openai-codex-subscription-auth.md](docs/openai-codex-subscription-auth.md) for OpenAI Codex auth setup and [docs/README.md](docs/README.md) for design docs and runbooks.
+
+## Development
+
+See [docs/development.md](docs/development.md) for local setup, building all binaries, and running checks and tests.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

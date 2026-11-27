@@ -1,6 +1,7 @@
 package authstore
 
 import (
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -98,7 +99,7 @@ func TestFileStoreUpdateIsLockSafe(t *testing.T) {
 			defer wg.Done()
 			if err := store.Update(provider.OpenAICodex, func(current Credential, ok bool) (Credential, bool, error) {
 				if !ok || current.OAuth == nil {
-					t.Fatalf("missing credential in update: ok=%t current=%#v", ok, current)
+					return Credential{}, false, fmt.Errorf("missing credential in update: ok=%t current=%#v", ok, current)
 				}
 				next := *current.OAuth
 				next.AccessToken += "x"

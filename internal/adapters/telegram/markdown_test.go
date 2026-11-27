@@ -18,4 +18,3 @@ func TestMarkdownToTelegramHTMLRendersCommonMarkdown(t *testing.T) {
 		}
 	}
 }
-

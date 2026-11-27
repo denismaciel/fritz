@@ -6,4 +6,3 @@ type RequestAuth struct {
 	AccountID   string
 	Headers     map[string]string
 }
-

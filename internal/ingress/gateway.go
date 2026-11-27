@@ -189,7 +189,7 @@ func (g *Gateway) HandleInboundStream(ctx context.Context, message InboundMessag
 			UserID:  message.UserID,
 			Text:    replyText,
 		}},
-		}, nil
+	}, nil
 }
 
 func (g *Gateway) ClearSessionKey(_ context.Context, sessionKey string) error {

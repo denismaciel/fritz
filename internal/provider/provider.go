@@ -31,4 +31,3 @@ func MustParse(value string) Kind {
 	}
 	return kind
 }
-

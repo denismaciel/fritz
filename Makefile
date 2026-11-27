@@ -4,7 +4,7 @@ PROMPT ?= hi
 PREFIX ?= $(HOME)/.local
 INSTALL_BIN := $(PREFIX)/bin/$(APP)
 
-.PHONY: help build install run chat doctor fmt test clean
+.PHONY: help build install run chat doctor fmt check test clean
 
 help:
 	@printf "targets:\n"
@@ -14,6 +14,7 @@ help:
 	@printf "  make chat    start chat loop\n"
 	@printf "  make doctor  check env\n"
 	@printf "  make fmt     format go code\n"
+	@printf "  make check   verify formatting and run go vet\n"
 	@printf "  make test    run tests\n"
 	@printf "  make clean   remove build output\n"
 
@@ -36,6 +37,11 @@ doctor:
 
 fmt:
 	gofmt -w $$(find . -type f -name '*.go')
+
+check:
+	@unformatted=$$(gofmt -l $$(find . -type f -name '*.go')); \
+		if [ -n "$$unformatted" ]; then echo "Unformatted Go files:"; echo "$$unformatted"; exit 1; fi
+	go vet ./...
 
 test:
 	go test ./...

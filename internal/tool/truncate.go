@@ -7,11 +7,11 @@ import (
 )
 
 const (
-	DefaultMaxLines   = 2000
-	DefaultMaxBytes   = 50 * 1024
-	GrepMaxLineLength = 500
+	DefaultMaxLines     = 2000
+	DefaultMaxBytes     = 50 * 1024
+	GrepMaxLineLength   = 500
 	DefaultReadMaxBytes = 128 * 1024
-	DefaultGrepLimit = 100
+	DefaultGrepLimit    = 100
 )
 
 type TruncationResult struct {

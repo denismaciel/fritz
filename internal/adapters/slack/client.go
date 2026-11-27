@@ -13,19 +13,19 @@ import (
 )
 
 type HTTPClient struct {
-	client    *http.Client
-	endpoint  string
-	botToken  string
-	appToken  string
+	client   *http.Client
+	endpoint string
+	botToken string
+	appToken string
 }
 
 type apiResponse[T any] struct {
-	OK    bool   `json:"ok"`
-	Error string `json:"error,omitempty"`
-	URL   string `json:"url,omitempty"`
+	OK     bool   `json:"ok"`
+	Error  string `json:"error,omitempty"`
+	URL    string `json:"url,omitempty"`
 	FileID string `json:"file_id,omitempty"`
-	TS    string `json:"ts,omitempty"`
-	Files []struct {
+	TS     string `json:"ts,omitempty"`
+	Files  []struct {
 		ID string `json:"id,omitempty"`
 	} `json:"files,omitempty"`
 	Messages []HistoryMessage `json:"messages,omitempty"`

@@ -5,6 +5,7 @@ This directory collects project notes, feature docs, task packs, runbooks, and r
 ## Start here
 
 - Project overview: [`../README.md`](../README.md)
+- Development guide: [`development.md`](development.md)
 - High-level roadmap: [`../plan.md`](../plan.md)
 
 ## Feature and design docs
