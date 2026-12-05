@@ -178,14 +178,16 @@ type Source struct {
 	Session                  SessionConfigSource
 	Prompt                   PromptConfigSource
 	Runtime                  RuntimeConfigSource
+	trusted                  bool
 }
 
 type Sources struct {
-	Defaults   Source
-	GlobalFile Source
-	File       Source
-	Env        Source
-	Flags      Source
+	Defaults           Source
+	GlobalFile         Source
+	File               Source
+	Env                Source
+	Flags              Source
+	TrustProjectConfig bool
 }
 
 func GlobalConfigPath() string {
@@ -348,6 +350,7 @@ func LoadForDir(dir string, overridePath string) (Source, string, error) {
 		}
 		return Source{}, "", err
 	}
+	source.trusted = required
 	return source, path, nil
 }
 
@@ -363,8 +366,32 @@ func LoadFile(path string) (Source, error) {
 	return raw.toSource()
 }
 
+func sanitizeUntrustedProjectSource(s Source) Source {
+	s.GeminiAPIKey = ""
+	s.GeminiEndpoint = ""
+	s.OpenAICodexEndpoint = ""
+	s.OpenAICodexAuthBaseURL = ""
+	s.OpenAICodexClientID = ""
+	s.OpenAICodexOriginator = ""
+	s.OpenAICodexRedirectURL = ""
+	s.Telegram.BotToken = ""
+	s.Telegram.Endpoint = ""
+	s.Telegram.PairingToken = ""
+	s.Telegram.AllowedUsers = nil
+	s.Slack.BotToken = ""
+	s.Slack.AppToken = ""
+	s.Slack.Endpoint = ""
+	s.Slack.AllowedUsers = nil
+	s.Slack.AllowedChannels = nil
+	return s
+}
+
 func Resolve(s Sources) Runtime {
-	providerValue := firstNonEmpty(s.Flags.Provider, s.Env.Provider, s.File.Provider, s.GlobalFile.Provider, s.Defaults.Provider)
+	projectFile := s.File
+	if !s.TrustProjectConfig && !s.File.trusted {
+		projectFile = sanitizeUntrustedProjectSource(s.File)
+	}
+	providerValue := firstNonEmpty(s.Flags.Provider, s.Env.Provider, projectFile.Provider, s.GlobalFile.Provider, s.Defaults.Provider)
 	providerKind, err := provider.Parse(providerValue)
 	if err != nil {
 		providerKind = provider.Kind(strings.TrimSpace(providerValue))
@@ -372,7 +399,7 @@ func Resolve(s Sources) Runtime {
 	modelID := firstNonEmpty(
 		s.Flags.ModelID,
 		s.Env.ModelID,
-		s.File.ModelID,
+		projectFile.ModelID,
 		s.GlobalFile.ModelID,
 	)
 	if modelID == "" {
@@ -383,7 +410,7 @@ func Resolve(s Sources) Runtime {
 		GeminiAPIKey: firstNonEmpty(
 			s.Flags.GeminiAPIKey,
 			s.Env.GeminiAPIKey,
-			s.File.GeminiAPIKey,
+			projectFile.GeminiAPIKey,
 			s.GlobalFile.GeminiAPIKey,
 			s.Defaults.GeminiAPIKey,
 		),
@@ -391,56 +418,56 @@ func Resolve(s Sources) Runtime {
 		GeminiEndpoint: firstNonEmpty(
 			s.Flags.GeminiEndpoint,
 			s.Env.GeminiEndpoint,
-			s.File.GeminiEndpoint,
+			projectFile.GeminiEndpoint,
 			s.GlobalFile.GeminiEndpoint,
 			s.Defaults.GeminiEndpoint,
 		),
 		GeminiEmbeddingModelID: firstNonEmpty(
 			s.Flags.GeminiEmbeddingModelID,
 			s.Env.GeminiEmbeddingModelID,
-			s.File.GeminiEmbeddingModelID,
+			projectFile.GeminiEmbeddingModelID,
 			s.GlobalFile.GeminiEmbeddingModelID,
 			s.Defaults.GeminiEmbeddingModelID,
 		),
 		GeminiEmbeddingDimension: firstNonNilInt(
 			s.Flags.GeminiEmbeddingDimension,
 			s.Env.GeminiEmbeddingDimension,
-			s.File.GeminiEmbeddingDimension,
+			projectFile.GeminiEmbeddingDimension,
 			s.GlobalFile.GeminiEmbeddingDimension,
 			s.Defaults.GeminiEmbeddingDimension,
 		),
 		OpenAICodexEndpoint: firstNonEmpty(
 			s.Flags.OpenAICodexEndpoint,
 			s.Env.OpenAICodexEndpoint,
-			s.File.OpenAICodexEndpoint,
+			projectFile.OpenAICodexEndpoint,
 			s.GlobalFile.OpenAICodexEndpoint,
 			s.Defaults.OpenAICodexEndpoint,
 		),
 		OpenAICodexAuthBaseURL: firstNonEmpty(
 			s.Flags.OpenAICodexAuthBaseURL,
 			s.Env.OpenAICodexAuthBaseURL,
-			s.File.OpenAICodexAuthBaseURL,
+			projectFile.OpenAICodexAuthBaseURL,
 			s.GlobalFile.OpenAICodexAuthBaseURL,
 			s.Defaults.OpenAICodexAuthBaseURL,
 		),
 		OpenAICodexClientID: firstNonEmpty(
 			s.Flags.OpenAICodexClientID,
 			s.Env.OpenAICodexClientID,
-			s.File.OpenAICodexClientID,
+			projectFile.OpenAICodexClientID,
 			s.GlobalFile.OpenAICodexClientID,
 			s.Defaults.OpenAICodexClientID,
 		),
 		OpenAICodexOriginator: firstNonEmpty(
 			s.Flags.OpenAICodexOriginator,
 			s.Env.OpenAICodexOriginator,
-			s.File.OpenAICodexOriginator,
+			projectFile.OpenAICodexOriginator,
 			s.GlobalFile.OpenAICodexOriginator,
 			s.Defaults.OpenAICodexOriginator,
 		),
 		OpenAICodexRedirectURL: firstNonEmpty(
 			s.Flags.OpenAICodexRedirectURL,
 			s.Env.OpenAICodexRedirectURL,
-			s.File.OpenAICodexRedirectURL,
+			projectFile.OpenAICodexRedirectURL,
 			s.GlobalFile.OpenAICodexRedirectURL,
 			s.Defaults.OpenAICodexRedirectURL,
 		),
@@ -448,41 +475,42 @@ func Resolve(s Sources) Runtime {
 			BotToken: firstNonEmpty(
 				s.Flags.Telegram.BotToken,
 				s.Env.Telegram.BotToken,
-				s.File.Telegram.BotToken,
+				projectFile.Telegram.BotToken,
 				s.GlobalFile.Telegram.BotToken,
 				s.Defaults.Telegram.BotToken,
 			),
 			Endpoint: firstNonEmpty(
 				s.Flags.Telegram.Endpoint,
 				s.Env.Telegram.Endpoint,
-				s.File.Telegram.Endpoint,
+				projectFile.Telegram.Endpoint,
 				s.GlobalFile.Telegram.Endpoint,
 				s.Defaults.Telegram.Endpoint,
 			),
 			PollTimeout: firstNonNilDuration(
 				s.Flags.Telegram.PollTimeout,
 				s.Env.Telegram.PollTimeout,
-				s.File.Telegram.PollTimeout,
+				projectFile.Telegram.PollTimeout,
 				s.GlobalFile.Telegram.PollTimeout,
 				s.Defaults.Telegram.PollTimeout,
 			),
 			PairingToken: firstNonEmpty(
 				s.Flags.Telegram.PairingToken,
 				s.Env.Telegram.PairingToken,
-				s.File.Telegram.PairingToken,
+				projectFile.Telegram.PairingToken,
 				s.GlobalFile.Telegram.PairingToken,
 				s.Defaults.Telegram.PairingToken,
 			),
-			AllowedUsers: mergeStringLists(
-				s.GlobalFile.Telegram.AllowedUsers,
-				s.File.Telegram.AllowedUsers,
-				s.Env.Telegram.AllowedUsers,
+			AllowedUsers: firstNonEmptyStringList(
 				s.Flags.Telegram.AllowedUsers,
+				s.Env.Telegram.AllowedUsers,
+				projectFile.Telegram.AllowedUsers,
+				s.GlobalFile.Telegram.AllowedUsers,
+				s.Defaults.Telegram.AllowedUsers,
 			),
 			TrainingDBPath: firstNonEmpty(
 				s.Flags.Telegram.TrainingDBPath,
 				s.Env.Telegram.TrainingDBPath,
-				s.File.Telegram.TrainingDBPath,
+				projectFile.Telegram.TrainingDBPath,
 				s.GlobalFile.Telegram.TrainingDBPath,
 				s.Defaults.Telegram.TrainingDBPath,
 			),
@@ -491,40 +519,42 @@ func Resolve(s Sources) Runtime {
 			BotToken: firstNonEmpty(
 				s.Flags.Slack.BotToken,
 				s.Env.Slack.BotToken,
-				s.File.Slack.BotToken,
+				projectFile.Slack.BotToken,
 				s.GlobalFile.Slack.BotToken,
 				s.Defaults.Slack.BotToken,
 			),
 			AppToken: firstNonEmpty(
 				s.Flags.Slack.AppToken,
 				s.Env.Slack.AppToken,
-				s.File.Slack.AppToken,
+				projectFile.Slack.AppToken,
 				s.GlobalFile.Slack.AppToken,
 				s.Defaults.Slack.AppToken,
 			),
 			Endpoint: firstNonEmpty(
 				s.Flags.Slack.Endpoint,
 				s.Env.Slack.Endpoint,
-				s.File.Slack.Endpoint,
+				projectFile.Slack.Endpoint,
 				s.GlobalFile.Slack.Endpoint,
 				s.Defaults.Slack.Endpoint,
 			),
-			AllowedUsers: mergeStringLists(
-				s.GlobalFile.Slack.AllowedUsers,
-				s.File.Slack.AllowedUsers,
-				s.Env.Slack.AllowedUsers,
+			AllowedUsers: firstNonEmptyStringList(
 				s.Flags.Slack.AllowedUsers,
+				s.Env.Slack.AllowedUsers,
+				projectFile.Slack.AllowedUsers,
+				s.GlobalFile.Slack.AllowedUsers,
+				s.Defaults.Slack.AllowedUsers,
 			),
-			AllowedChannels: mergeStringLists(
-				s.GlobalFile.Slack.AllowedChannels,
-				s.File.Slack.AllowedChannels,
-				s.Env.Slack.AllowedChannels,
+			AllowedChannels: firstNonEmptyStringList(
 				s.Flags.Slack.AllowedChannels,
+				s.Env.Slack.AllowedChannels,
+				projectFile.Slack.AllowedChannels,
+				s.GlobalFile.Slack.AllowedChannels,
+				s.Defaults.Slack.AllowedChannels,
 			),
 			Assistant: firstNonNilBool(
 				s.Flags.Slack.Assistant,
 				s.Env.Slack.Assistant,
-				s.File.Slack.Assistant,
+				projectFile.Slack.Assistant,
 				s.GlobalFile.Slack.Assistant,
 				s.Defaults.Slack.Assistant,
 			),
@@ -533,14 +563,15 @@ func Resolve(s Sources) Runtime {
 			Enabled: firstNonNilBool(
 				s.Flags.Heartbeat.Enabled,
 				s.Env.Heartbeat.Enabled,
-				s.File.Heartbeat.Enabled,
+				projectFile.Heartbeat.Enabled,
 				s.GlobalFile.Heartbeat.Enabled,
 				s.Defaults.Heartbeat.Enabled,
 			),
 			Interval: firstNonNilDuration(
 				s.Flags.Heartbeat.Interval,
 				s.Env.Heartbeat.Interval,
-				s.File.Heartbeat.Interval,
+				projectFile.Heartbeat.Interval,
+				s.GlobalFile.Heartbeat.Interval,
 				s.Defaults.Heartbeat.Interval,
 			),
 		},
@@ -548,14 +579,14 @@ func Resolve(s Sources) Runtime {
 			File: firstNonEmpty(
 				s.Flags.Log.File,
 				s.Env.Log.File,
-				s.File.Log.File,
+				projectFile.Log.File,
 				s.GlobalFile.Log.File,
 				s.Defaults.Log.File,
 			),
 			Level: firstNonEmpty(
 				s.Flags.Log.Level,
 				s.Env.Log.Level,
-				s.File.Log.Level,
+				projectFile.Log.Level,
 				s.GlobalFile.Log.Level,
 				s.Defaults.Log.Level,
 			),
@@ -564,7 +595,7 @@ func Resolve(s Sources) Runtime {
 			ShowHelpOnStart: firstNonNilBool(
 				s.Flags.Chat.ShowHelpOnStart,
 				s.Env.Chat.ShowHelpOnStart,
-				s.File.Chat.ShowHelpOnStart,
+				projectFile.Chat.ShowHelpOnStart,
 				s.GlobalFile.Chat.ShowHelpOnStart,
 				s.Defaults.Chat.ShowHelpOnStart,
 			),
@@ -573,49 +604,50 @@ func Resolve(s Sources) Runtime {
 			Enabled: firstNonNilBool(
 				s.Flags.Session.Enabled,
 				s.Env.Session.Enabled,
-				s.File.Session.Enabled,
+				projectFile.Session.Enabled,
 				s.GlobalFile.Session.Enabled,
 				s.Defaults.Session.Enabled,
 			),
 			Dir: firstNonEmpty(
 				s.Flags.Session.Dir,
 				s.Env.Session.Dir,
-				s.File.Session.Dir,
+				projectFile.Session.Dir,
 				s.GlobalFile.Session.Dir,
 				s.Defaults.Session.Dir,
 			),
 			AutoCompact: firstNonNilBool(
 				s.Flags.Session.AutoCompact,
 				s.Env.Session.AutoCompact,
-				s.File.Session.AutoCompact,
+				projectFile.Session.AutoCompact,
 				s.GlobalFile.Session.AutoCompact,
 				s.Defaults.Session.AutoCompact,
 			),
 			CompactThresholdTurns: firstNonNilInt(
 				s.Flags.Session.CompactThresholdTurns,
 				s.Env.Session.CompactThresholdTurns,
-				s.File.Session.CompactThresholdTurns,
+				projectFile.Session.CompactThresholdTurns,
 				s.GlobalFile.Session.CompactThresholdTurns,
 				s.Defaults.Session.CompactThresholdTurns,
 			),
 			CompactKeepTurns: firstNonNilInt(
 				s.Flags.Session.CompactKeepTurns,
 				s.Env.Session.CompactKeepTurns,
-				s.File.Session.CompactKeepTurns,
+				projectFile.Session.CompactKeepTurns,
 				s.GlobalFile.Session.CompactKeepTurns,
 				s.Defaults.Session.CompactKeepTurns,
 			),
 			CompactThresholdTokens: firstNonNilInt(
 				s.Flags.Session.CompactThresholdTokens,
 				s.Env.Session.CompactThresholdTokens,
-				s.File.Session.CompactThresholdTokens,
+				projectFile.Session.CompactThresholdTokens,
 				s.GlobalFile.Session.CompactThresholdTokens,
 				s.Defaults.Session.CompactThresholdTokens,
 			),
 			CompactTargetTokens: firstNonNilInt(
 				s.Flags.Session.CompactTargetTokens,
 				s.Env.Session.CompactTargetTokens,
-				s.File.Session.CompactTargetTokens,
+				projectFile.Session.CompactTargetTokens,
+				s.GlobalFile.Session.CompactTargetTokens,
 				s.Defaults.Session.CompactTargetTokens,
 			),
 		},
@@ -623,13 +655,14 @@ func Resolve(s Sources) Runtime {
 			NoSkills: firstNonNilBool(
 				s.Flags.Prompt.NoSkills,
 				s.Env.Prompt.NoSkills,
-				s.File.Prompt.NoSkills,
+				projectFile.Prompt.NoSkills,
 				s.GlobalFile.Prompt.NoSkills,
 				s.Defaults.Prompt.NoSkills,
 			),
 			SkillPaths: mergeStringLists(
+				s.Defaults.Prompt.SkillPaths,
 				s.GlobalFile.Prompt.SkillPaths,
-				s.File.Prompt.SkillPaths,
+				projectFile.Prompt.SkillPaths,
 				s.Env.Prompt.SkillPaths,
 				s.Flags.Prompt.SkillPaths,
 			),
@@ -637,7 +670,7 @@ func Resolve(s Sources) Runtime {
 		CommandTimeout: firstNonNilDuration(
 			s.Flags.Runtime.CommandTimeout,
 			s.Env.Runtime.CommandTimeout,
-			s.File.Runtime.CommandTimeout,
+			projectFile.Runtime.CommandTimeout,
 			s.GlobalFile.Runtime.CommandTimeout,
 			s.Defaults.Runtime.CommandTimeout,
 		),
@@ -645,25 +678,28 @@ func Resolve(s Sources) Runtime {
 }
 
 func (c Runtime) HasGeminiAPIKey() bool {
-	return c.GeminiAPIKey != ""
+	return strings.TrimSpace(c.GeminiAPIKey) != ""
 }
 
 func (c Runtime) Validate() error {
-	if _, err := provider.Parse(string(c.Provider)); err != nil {
+	kind, err := provider.Parse(string(c.Provider))
+	if err != nil {
 		return err
 	}
-	if err := validateModelForProvider(c.Provider, c.ModelID); err != nil {
+	if err := validateModelForProvider(kind, c.ModelID); err != nil {
 		return err
 	}
-	switch c.Provider {
+	switch kind {
 	case provider.Gemini:
 		if !c.HasGeminiAPIKey() {
 			return errors.New("missing GEMINI_API_KEY")
 		}
+		return nil
 	case provider.OpenAICodex:
 		return nil
+	default:
+		return fmt.Errorf("unsupported provider %q", c.Provider)
 	}
-	return nil
 }
 
 func validateModelForProvider(kind provider.Kind, modelID string) error {
@@ -787,6 +823,15 @@ func firstNonNilDuration(values ...*time.Duration) time.Duration {
 		}
 	}
 	return 0
+}
+
+func firstNonEmptyStringList(values ...[]string) []string {
+	for _, list := range values {
+		if compacted := compactStrings(list); len(compacted) > 0 {
+			return compacted
+		}
+	}
+	return nil
 }
 
 func mergeStringLists(values ...[]string) []string {

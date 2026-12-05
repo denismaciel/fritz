@@ -1,17 +1,16 @@
 package authstore
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
-	"syscall"
 	"time"
 
 	"fritz/internal/config"
+	"fritz/internal/fsstore"
 	"fritz/internal/provider"
 )
 
@@ -207,39 +206,23 @@ func (s *FileStore) Update(kind provider.Kind, fn func(Credential, bool) (Creden
 			}
 			data.Credentials[kind] = next
 		}
-		return secretstoreWriteAtomic(s.path, data, 0o600)
+		return fsstore.WriteJSONAtomic(s.path, data)
 	})
 }
 
 func (s *FileStore) withLock(fn func() error) error {
-	if err := os.MkdirAll(filepath.Dir(s.lockPath), 0o755); err != nil {
-		return err
+	if s.lockPath != "" {
+		return fsstore.WithLockFile(s.lockPath, fn)
 	}
-	file, err := os.OpenFile(s.lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err != nil {
-		return err
-	}
-	defer func() { _ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN) }()
-	return fn()
+	return fsstore.WithLock(s.path, fn)
 }
 
 func (s *FileStore) loadUnlocked() (fileData, error) {
-	data := fileData{
+	data, _, err := fsstore.ReadJSON(s.path, fileData{
 		Version:     CurrentVersion,
 		Credentials: map[provider.Kind]Credential{},
-	}
-	raw, err := os.ReadFile(s.path)
+	})
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return data, nil
-		}
-		return fileData{}, err
-	}
-	if err := json.Unmarshal(raw, &data); err != nil {
 		return fileData{}, err
 	}
 	if data.Credentials == nil {
@@ -360,39 +343,6 @@ func listEntries(values map[provider.Kind]Credential) []ListEntry {
 		})
 	}
 	return out
-}
-
-func secretstoreWriteAtomic(path string, value any, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(append(data, '\n')); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Chmod(tmpPath, mode); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
 }
 
 func FormatStatus(entry Credential) string {

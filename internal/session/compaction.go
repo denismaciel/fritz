@@ -2,9 +2,11 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"fritz/internal/chat"
 	"fritz/internal/config"
@@ -20,6 +22,12 @@ type CompactionPreparation struct {
 	MessagesBefore   int
 }
 
+type compactionPlanDetail struct {
+	prep           CompactionPreparation
+	cutMsgIdx      int
+	priorSummaries []string
+}
+
 type compactOptions struct {
 	keepTurns          int
 	targetTokens       int
@@ -29,31 +37,53 @@ type compactOptions struct {
 const compactionSystemPrompt = "You are a precise context compaction assistant. Summarize prior conversation turns for another model so it can continue the same task without losing important decisions, constraints, tool results, file paths, or unresolved work. Return only the compacted summary."
 
 func PrepareCompaction(manager *Manager, keepTurns int) (CompactionPreparation, bool) {
-	context := manager.BuildContext()
-	if keepTurns <= 0 || len(context.Transcript) <= keepTurns {
+	if manager == nil {
 		return CompactionPreparation{}, false
 	}
-	startIndex := len(context.Transcript) - keepTurns
-	turnStartIDs := turnStartEntryIDs(manager.Branch(""))
-	if len(turnStartIDs) <= keepTurns || startIndex >= len(turnStartIDs) {
+	detail, ok := prepareCompactionFromActive(manager.buildActiveContext(), keepTurns)
+	if !ok {
 		return CompactionPreparation{}, false
 	}
-	firstKept := turnStartIDs[startIndex]
-	branch := manager.Branch("")
-	messagesBefore := 0
-	for _, line := range branch {
-		if line.ID == firstKept {
-			break
-		}
-		if line.Type == MessageEntryType {
-			messagesBefore++
+	return detail.prep, true
+}
+
+func prepareCompactionFromActive(active activeContext, keepTurns int) (compactionPlanDetail, bool) {
+	totalTurns := len(active.turns)
+	if keepTurns < 0 || totalTurns == 0 || totalTurns <= keepTurns {
+		return compactionPlanDetail{}, false
+	}
+	startIndex := totalTurns - keepTurns
+	var (
+		cutMsgIdx        int
+		firstKeptEntryID string
+	)
+	if keepTurns > 0 {
+		firstKeptTurn := active.turns[startIndex]
+		cutMsgIdx = firstKeptTurn.startMsgIdx
+		firstKeptEntryID = firstKeptTurn.startEntryID
+	} else {
+		cutMsgIdx = active.turns[totalTurns-1].endMsgIdx + 1
+		if cutMsgIdx < len(active.messages) {
+			firstKeptEntryID = active.messages[cutMsgIdx].entryID
 		}
 	}
-	return CompactionPreparation{
-		FirstKeptEntryID: firstKept,
-		DroppedTurns:     append(chat.Transcript(nil), context.Transcript[:startIndex]...),
-		KeptTurns:        append(chat.Transcript(nil), context.Transcript[startIndex:]...),
-		MessagesBefore:   messagesBefore,
+
+	var priorSummaries []string
+	for _, am := range active.messages[:cutMsgIdx] {
+		if text := strings.TrimSpace(am.summaryText); text != "" {
+			priorSummaries = append(priorSummaries, text)
+		}
+	}
+
+	return compactionPlanDetail{
+		prep: CompactionPreparation{
+			FirstKeptEntryID: firstKeptEntryID,
+			DroppedTurns:     append(chat.Transcript(nil), active.transcript[:startIndex]...),
+			KeptTurns:        append(chat.Transcript(nil), active.transcript[startIndex:]...),
+			MessagesBefore:   cutMsgIdx,
+		},
+		cutMsgIdx:      cutMsgIdx,
+		priorSummaries: priorSummaries,
 	}, true
 }
 
@@ -65,28 +95,34 @@ func Compact(ctx context.Context, manager *Manager, gateway model.Client, modelI
 }
 
 func compactWithOptions(ctx context.Context, manager *Manager, gateway model.Client, modelID string, opts compactOptions) (CompactionPreparation, string, error) {
-	preparation, ok := PrepareCompaction(manager, opts.keepTurns)
+	active := manager.buildActiveContext()
+	detail, ok := prepareCompactionFromActive(active, opts.keepTurns)
 	if !ok {
 		return CompactionPreparation{}, "", errors.New("nothing to compact")
 	}
-	summary, err := summarizeTurns(ctx, gateway, modelID, preparation.DroppedTurns, opts.customInstructions)
+	summary, err := summarizeTurns(ctx, gateway, modelID, detail.prep.DroppedTurns, detail.priorSummaries, opts.customInstructions)
 	if err != nil {
 		return CompactionPreparation{}, "", err
 	}
-	replacementMessages := buildReplacementMessages(manager.Branch(""), preparation.FirstKeptEntryID, summary, opts.targetTokens)
-	if _, err := manager.AppendCompaction(summary, preparation.FirstKeptEntryID, preparation.MessagesBefore, replacementMessages); err != nil {
+	rawMessages := buildRawReplacementMessages(active, detail.cutMsgIdx, summary)
+	replacementMessages := fitCompactedMessages(rawMessages, opts.targetTokens)
+	if _, err := manager.AppendCompaction(summary, detail.prep.FirstKeptEntryID, detail.prep.MessagesBefore, replacementMessages); err != nil {
 		return CompactionPreparation{}, "", err
 	}
-	return preparation, summary, nil
+	return detail.prep, summary, nil
 }
 
 func MaybeAutoCompact(ctx context.Context, manager *Manager, cfg config.SessionConfig, gateway model.Client, modelID string) (bool, error) {
-	context := manager.BuildContext()
-	plan := PlanCompaction(cfg, context.Transcript, model.EstimateMessagesTokens(context.Messages))
+	active := manager.buildActiveContext()
+	activeMsgs := activeMessagesToModel(active.messages)
+	plan := PlanCompaction(cfg, active.transcript, model.EstimateMessagesTokens(activeMsgs))
+	targetTokens := effectiveCompactionTarget(cfg)
 	if !plan.ShouldCompact {
+		if cfg.Enabled && cfg.AutoCompact && plan.Reason == "token_threshold" && len(active.turns) == 0 {
+			return compactInFlightIfNeeded(ctx, manager, active, gateway, modelID, targetTokens, "", false)
+		}
 		return false, nil
 	}
-	targetTokens := effectiveCompactionTarget(cfg)
 	keepTurns := plan.KeepTurns
 	if targetTokens > 0 {
 		keepTurns = chooseKeepTurnsForTarget(manager, targetTokens, keepTurns)
@@ -108,11 +144,29 @@ func MaybeCompactRequest(
 	gateway model.Client,
 	req model.Request,
 ) (model.Request, bool, error) {
-	plan := PlanCompaction(cfg, manager.BuildContext().Transcript, model.EstimateRequestTokens(req))
+	active := manager.buildActiveContext()
+	plan := PlanCompaction(cfg, active.transcript, model.EstimateRequestTokens(req))
+	targetTokens := effectiveCompactionTarget(cfg)
 	if !plan.ShouldCompact {
+		if cfg.Enabled && cfg.AutoCompact && plan.Reason == "token_threshold" && len(active.turns) == 0 {
+			compacted, err := compactInFlightIfNeeded(
+				ctx,
+				manager,
+				active,
+				gateway,
+				req.ModelID,
+				targetTokens,
+				"Preserve enough recent context for the next model step.",
+				false,
+			)
+			if err != nil || !compacted {
+				return req, false, err
+			}
+			req.Messages = manager.BuildContext().Messages
+			return req, true, nil
+		}
 		return req, false, nil
 	}
-	targetTokens := effectiveCompactionTarget(cfg)
 	keepTurns := plan.KeepTurns
 	if targetTokens > 0 {
 		keepTurns = chooseKeepTurnsForTarget(manager, targetTokens, keepTurns)
@@ -148,18 +202,40 @@ func RetryAfterOverflow(
 	if !cfg.Enabled || !cfg.AutoCompact {
 		return model.Response{}, false, errors.New("auto-compaction disabled")
 	}
+	active := manager.buildActiveContext()
 	targetTokens := effectiveCompactionTarget(cfg)
-	keepTurns := cfg.CompactKeepTurns
-	if targetTokens > 0 {
-		keepTurns = chooseKeepTurnsForTarget(manager, targetTokens, keepTurns)
-	}
-	_, _, err := compactWithOptions(ctx, manager, gateway, req.ModelID, compactOptions{
-		keepTurns:          keepTurns,
-		targetTokens:       targetTokens,
-		customInstructions: "The previous model call overflowed context. Preserve enough detail to retry the next model step.",
-	})
-	if err != nil {
-		return model.Response{}, false, err
+	if len(active.turns) == 0 {
+		compacted, err := compactInFlightIfNeeded(
+			ctx,
+			manager,
+			active,
+			gateway,
+			req.ModelID,
+			targetTokens,
+			"The previous model call overflowed context. Preserve enough detail to retry the next model step.",
+			true,
+		)
+		if err != nil {
+			return model.Response{}, false, err
+		}
+		if !compacted {
+			return model.Response{}, false, errors.New("nothing to compact")
+		}
+	} else {
+		keepTurns := cfg.CompactKeepTurns
+		if targetTokens > 0 {
+			keepTurns = chooseKeepTurnsForTarget(manager, targetTokens, keepTurns)
+		} else if keepTurns >= len(active.turns) {
+			keepTurns = len(active.turns) - 1
+		}
+		_, _, err := compactWithOptions(ctx, manager, gateway, req.ModelID, compactOptions{
+			keepTurns:          keepTurns,
+			targetTokens:       targetTokens,
+			customInstructions: "The previous model call overflowed context. Preserve enough detail to retry the next model step.",
+		})
+		if err != nil {
+			return model.Response{}, false, err
+		}
 	}
 	context := manager.BuildContext()
 	req.Messages = context.Messages
@@ -168,6 +244,116 @@ func RetryAfterOverflow(
 		return model.Response{}, false, err
 	}
 	return response, true, nil
+}
+
+func compactInFlightIfNeeded(
+	ctx context.Context,
+	manager *Manager,
+	active activeContext,
+	gateway model.Client,
+	modelID string,
+	targetTokens int,
+	customInstructions string,
+	force bool,
+) (bool, error) {
+	if len(active.messages) <= 1 {
+		return false, nil
+	}
+	cutMsgIdx := 0
+	var priorSummaries []string
+	for cutMsgIdx < len(active.messages) && strings.TrimSpace(active.messages[cutMsgIdx].summaryText) != "" {
+		priorSummaries = append(priorSummaries, strings.TrimSpace(active.messages[cutMsgIdx].summaryText))
+		cutMsgIdx++
+	}
+	inFlight := active.messages[cutMsgIdx:]
+	if len(inFlight) == 0 {
+		return false, nil
+	}
+	beforeMsgs := activeMessagesToModel(active.messages)
+	beforeTokens := model.EstimateMessagesTokens(beforeMsgs)
+	if !force {
+		if targetTokens <= 0 || beforeTokens <= targetTokens {
+			return false, nil
+		}
+		if !hasCompactableInFlightContent(inFlight) {
+			return false, nil
+		}
+	}
+
+	notes := buildInFlightSummaryNotes(inFlight)
+	summary, err := summarizeTurns(ctx, gateway, modelID, nil, priorSummaries, combineInstructions(notes, customInstructions))
+	if err != nil {
+		return false, err
+	}
+	rawMessages := buildRawReplacementMessages(active, cutMsgIdx, summary)
+	replacementMessages := fitCompactedMessages(rawMessages, targetTokens)
+	if !force && model.EstimateMessagesTokens(replacementMessages) >= beforeTokens {
+		return false, nil
+	}
+	firstKeptID := ""
+	if cutMsgIdx < len(active.messages) {
+		firstKeptID = active.messages[cutMsgIdx].entryID
+	}
+	if _, err := manager.AppendCompaction(summary, firstKeptID, cutMsgIdx, replacementMessages); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func hasCompactableInFlightContent(inFlight []activeMessage) bool {
+	if len(inFlight) > 1 {
+		return true
+	}
+	for _, am := range inFlight {
+		if messageHasToolResult(am.msg) || messageHasImage(am.msg) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildInFlightSummaryNotes(inFlight []activeMessage) string {
+	var b strings.Builder
+	b.WriteString("In-flight turn activity to summarize before trimming oversized payloads:\n")
+	for _, am := range inFlight {
+		if text := strings.TrimSpace(am.msg.Text()); text != "" {
+			b.WriteString(string(am.msg.Role))
+			b.WriteString(": ")
+			b.WriteString(truncateUTF8Bytes(text, 2000))
+			b.WriteByte('\n')
+		}
+		for _, part := range am.msg.Parts {
+			if part.ToolCall != nil {
+				args, _ := json.Marshal(part.ToolCall.Args)
+				b.WriteString("tool_call ")
+				b.WriteString(part.ToolCall.Name)
+				b.WriteString("(")
+				b.WriteString(truncateUTF8Bytes(string(args), 512))
+				b.WriteString(")\n")
+			}
+			if part.ToolResult != nil {
+				b.WriteString("tool_result ")
+				b.WriteString(part.ToolResult.Name)
+				b.WriteString(": ")
+				b.WriteString(truncateUTF8Bytes(strings.TrimSpace(part.ToolResult.Text()), 2000))
+				b.WriteByte('\n')
+			}
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func combineInstructions(a string, b string) string {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	switch {
+	case a == "":
+		return b
+	case b == "":
+		return a
+	default:
+		return a + "\n\n" + b
+	}
 }
 
 func GenerateBranchSummary(
@@ -192,7 +378,7 @@ func GenerateBranchSummary(
 		case UserPromptKind:
 			pendingUser = line.Text
 		case ModelResponseKind:
-			if pendingUser != "" && line.Text != "" {
+			if pendingUser != "" && line.Text != "" && !messageHasToolCall(line.Message) {
 				transcript = append(transcript, chat.Turn{User: pendingUser, Assistant: line.Text})
 				pendingUser = ""
 			}
@@ -201,11 +387,22 @@ func GenerateBranchSummary(
 	if len(transcript) == 0 {
 		return "", errors.New("nothing to summarize")
 	}
-	return summarizeTurns(ctx, gateway, modelID, transcript, "Summarize the abandoned branch and preserve anything needed to continue elsewhere.")
+	return summarizeTurns(ctx, gateway, modelID, transcript, nil, "Summarize the abandoned branch and preserve anything needed to continue elsewhere.")
 }
 
-func summarizeTurns(ctx context.Context, gateway model.Client, modelID string, turns chat.Transcript, customInstructions string) (string, error) {
-	promptText := prompt.BuildCompactionPrompt(turns, customInstructions)
+func summarizeTurns(ctx context.Context, gateway model.Client, modelID string, turns chat.Transcript, priorSummaries []string, customInstructions string) (string, error) {
+	var instructions strings.Builder
+	if len(priorSummaries) > 0 {
+		instructions.WriteString("Incorporate and update the following prior context summary so important earlier decisions, constraints, and unresolved work are preserved:\n\n")
+		instructions.WriteString(strings.Join(priorSummaries, "\n\n"))
+	}
+	if custom := strings.TrimSpace(customInstructions); custom != "" {
+		if instructions.Len() > 0 {
+			instructions.WriteString("\n\n")
+		}
+		instructions.WriteString(custom)
+	}
+	promptText := prompt.BuildCompactionPrompt(turns, instructions.String())
 	response, err := gateway.Generate(ctx, model.Request{
 		SystemPrompt: compactionSystemPrompt,
 		ModelID:      modelID,
@@ -243,63 +440,55 @@ func collectAbandonedLines(manager *Manager, oldLeafID string, targetID string) 
 	return out
 }
 
-func turnStartEntryIDs(branch []Line) []string {
-	var ids []string
-	for _, line := range branch {
-		if line.Type == MessageEntryType && line.Kind == UserPromptKind {
-			ids = append(ids, line.ID)
-		}
+func activeMessagesToModel(active []activeMessage) []model.Message {
+	msgs := make([]model.Message, len(active))
+	for i, am := range active {
+		msgs[i] = am.msg
 	}
-	return ids
+	return msgs
 }
 
-func buildReplacementMessages(branch []Line, firstKeptEntryID string, summary string, targetTokens int) []model.Message {
-	out := []model.Message{model.TextMessage(model.UserRole, prompt.BuildCompactionSummaryMessage(summary))}
-	start := 0
-	if firstKeptEntryID != "" {
-		for i, line := range branch {
-			if line.ID == firstKeptEntryID {
-				start = i
-				break
-			}
-		}
+func buildRawReplacementMessages(active activeContext, cutMsgIdx int, summary string) []model.Message {
+	if cutMsgIdx < 0 {
+		cutMsgIdx = 0
 	}
-	for _, line := range branch[start:] {
-		switch line.Type {
-		case MessageEntryType:
-			out = append(out, line.Message)
-		case BranchSummaryEntryType:
-			out = append(out, model.TextMessage(model.UserRole, "Branch summary:\n"+line.Summary))
-		}
+	if cutMsgIdx > len(active.messages) {
+		cutMsgIdx = len(active.messages)
 	}
-	return fitCompactedMessages(out, targetTokens)
+	out := make([]model.Message, 0, 1+len(active.messages)-cutMsgIdx)
+	out = append(out, model.TextMessage(model.UserRole, prompt.BuildCompactionSummaryMessage(summary)))
+	for _, am := range active.messages[cutMsgIdx:] {
+		out = append(out, am.msg)
+	}
+	return out
 }
 
 func chooseKeepTurnsForTarget(manager *Manager, targetTokens int, fallbackKeepTurns int) int {
 	if targetTokens <= 0 {
 		return fallbackKeepTurns
 	}
-	context := manager.BuildContext()
-	if len(context.Transcript) == 0 {
-		return fallbackKeepTurns
+	active := manager.buildActiveContext()
+	totalTurns := len(active.turns)
+	if totalTurns == 0 {
+		return 0
 	}
-	if fallbackKeepTurns <= 0 {
-		fallbackKeepTurns = 1
+	if fallbackKeepTurns < 0 {
+		fallbackKeepTurns = 0
 	}
-	if fallbackKeepTurns > len(context.Transcript) {
-		fallbackKeepTurns = len(context.Transcript)
+	if fallbackKeepTurns >= totalTurns {
+		fallbackKeepTurns = totalTurns - 1
 	}
-	chosen := fallbackKeepTurns
-	branch := manager.Branch("")
-	for keepTurns := fallbackKeepTurns; keepTurns >= 1; keepTurns-- {
-		preparation, ok := PrepareCompaction(manager, keepTurns)
+	chosen := 0
+	for keepTurns := fallbackKeepTurns; keepTurns >= 0; keepTurns-- {
+		detail, ok := prepareCompactionFromActive(active, keepTurns)
 		if !ok {
 			continue
 		}
-		replacementMessages := buildReplacementMessages(branch, preparation.FirstKeptEntryID, "summary", targetTokens)
-		if model.EstimateMessagesTokens(replacementMessages) <= targetTokens {
-			chosen = keepTurns
-			break
+		// Estimate unfitted replacement messages so excess turns are summarized
+		// instead of being silently dropped later by fitCompactedMessages.
+		rawMessages := buildRawReplacementMessages(active, detail.cutMsgIdx, "summary")
+		if model.EstimateMessagesTokens(rawMessages) <= targetTokens {
+			return keepTurns
 		}
 		chosen = keepTurns
 	}
@@ -320,45 +509,107 @@ func fitCompactedMessages(messages []model.Message, targetTokens int) []model.Me
 		return out
 	}
 
-	for i := 1; i < len(out) && model.EstimateMessagesTokens(out) > targetTokens; i++ {
-		if isProtectedCompactionIndex(i, len(out)) || !messageHasToolResult(out[i]) {
+	// Pass 1a: Omit payloads on earlier tool results first while keeping tool call/result pairing intact.
+	for i := 1; i < len(out)-1 && model.EstimateMessagesTokens(out) > targetTokens; i++ {
+		if !messageHasToolResult(out[i]) {
 			continue
 		}
 		out[i] = omitToolResultPayloads(out[i])
 	}
 
+	// Pass 1b: If still over budget, also omit payloads on the latest tool result(s)
+	// rather than deleting the active user prompt or leaving oversized tool results unshrunk.
+	if len(out) > 1 && model.EstimateMessagesTokens(out) > targetTokens {
+		last := len(out) - 1
+		if messageHasToolResult(out[last]) {
+			out[last] = omitToolResultPayloads(out[last])
+		}
+	}
+
+	// Pass 2: Truncate non-protected non-tool messages (including image-heavy messages).
+	latestUserIdx := latestActiveUserPromptIndex(out)
 	for i := 1; i < len(out) && model.EstimateMessagesTokens(out) > targetTokens; i++ {
-		if isProtectedCompactionIndex(i, len(out)) || messageHasToolExchange(out[i]) {
+		if isProtectedFromCompactionDrop(i, out, latestUserIdx) {
 			continue
 		}
 		tokens := model.EstimateMessageTokens(out[i])
-		if tokens <= 64 {
+		if tokens <= 64 && !messageHasImage(out[i]) {
 			continue
 		}
 		out[i] = truncateMessageToTokens(out[i], max(16, targetTokens/4))
 	}
 
+	// Pass 3: Drop non-protected non-tool messages as a fallback (never dropping index 0,
+	// the active user prompt, the final message, or any tool exchange).
 	for i := 1; i < len(out) && model.EstimateMessagesTokens(out) > targetTokens; i++ {
-		if isProtectedCompactionIndex(i, len(out)) || messageHasToolExchange(out[i]) {
+		latestUserIdx = latestActiveUserPromptIndex(out)
+		if isProtectedFromCompactionDrop(i, out, latestUserIdx) {
 			continue
 		}
 		out = append(out[:i], out[i+1:]...)
 		i = 0
 	}
 
+	// Pass 4: Truncate protected non-tool messages (e.g. overlong active user prompt or image)
+	// to fit the remaining token budget.
 	for i := 1; i < len(out) && model.EstimateMessagesTokens(out) > targetTokens; i++ {
-		if isProtectedCompactionIndex(i, len(out)) && !messageHasToolExchange(out[i]) {
-			out[i] = truncateMessageToTokens(out[i], 24)
+		if messageHasToolExchange(out[i]) {
+			continue
+		}
+		total := model.EstimateMessagesTokens(out)
+		msgTokens := model.EstimateMessageTokens(out[i])
+		remaining := max(16, targetTokens-(total-msgTokens))
+		if msgTokens > remaining {
+			out[i] = truncateMessageToTokens(out[i], remaining)
+		}
+	}
+
+	// Pass 4b: If multiple protected non-tool messages still exceed targetTokens, cap each evenly.
+	if model.EstimateMessagesTokens(out) > targetTokens {
+		nonToolCount := 0
+		for i := 1; i < len(out); i++ {
+			if !messageHasToolExchange(out[i]) {
+				nonToolCount++
+			}
+		}
+		if nonToolCount > 0 {
+			perMsg := max(16, (targetTokens-model.EstimateMessageTokens(out[0]))/nonToolCount)
+			for i := 1; i < len(out) && model.EstimateMessagesTokens(out) > targetTokens; i++ {
+				if messageHasToolExchange(out[i]) {
+					continue
+				}
+				out[i] = truncateMessageToTokens(out[i], perMsg)
+			}
 		}
 	}
 	return out
 }
 
-func isProtectedCompactionIndex(index int, total int) bool {
-	if index <= 0 {
+func latestActiveUserPromptIndex(msgs []model.Message) int {
+	for i := len(msgs) - 1; i >= 1; i-- {
+		msg := msgs[i]
+		if msg.Role != model.UserRole || messageHasToolResult(msg) {
+			continue
+		}
+		text := strings.TrimSpace(msg.Text())
+		if prompt.IsCompactionSummaryMessage(text) || strings.HasPrefix(text, "Branch summary:\n") {
+			continue
+		}
+		if text != "" || messageHasImage(msg) {
+			return i
+		}
+	}
+	return -1
+}
+
+func isProtectedFromCompactionDrop(index int, msgs []model.Message, latestUserIdx int) bool {
+	if index <= 0 || index >= len(msgs)-1 {
 		return true
 	}
-	return index >= max(1, total-2)
+	if index == latestUserIdx {
+		return true
+	}
+	return messageHasToolExchange(msgs[index])
 }
 
 func messageHasToolResult(msg model.Message) bool {
@@ -401,26 +652,77 @@ func omitToolResultPayloads(msg model.Message) model.Message {
 	return model.Message{Role: msg.Role, Parts: parts}
 }
 
+func stripImageParts(msg model.Message) model.Message {
+	if !messageHasImage(msg) {
+		return msg
+	}
+	var b strings.Builder
+	for _, part := range msg.Parts {
+		if part.Text != "" && !part.Thought {
+			if b.Len() > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString(strings.TrimSpace(part.Text))
+		}
+	}
+	if b.Len() > 0 {
+		b.WriteByte('\n')
+	}
+	b.WriteString("[image omitted after compaction]")
+	return model.TextMessage(msg.Role, b.String())
+}
+
 func truncateMessageToTokens(msg model.Message, targetTokens int) model.Message {
 	if targetTokens <= 0 || model.EstimateMessageTokens(msg) <= targetTokens {
 		return msg
 	}
+	if messageHasToolResult(msg) {
+		return omitToolResultPayloads(msg)
+	}
+	if messageHasImage(msg) {
+		msg = stripImageParts(msg)
+		if model.EstimateMessageTokens(msg) <= targetTokens {
+			return msg
+		}
+	}
 	text := strings.TrimSpace(msg.Text())
 	if text == "" {
-		if messageHasToolResult(msg) {
-			return omitToolResultPayloads(msg)
+		return msg
+	}
+	limit := targetTokens * model.ApproxBytesPerToken
+	if limit < 1 {
+		limit = 1
+	}
+	if len(text) <= limit {
+		plain := model.TextMessage(msg.Role, text)
+		if model.EstimateMessageTokens(plain) < model.EstimateMessageTokens(msg) {
+			return plain
 		}
 		return msg
 	}
-	limit := max(24, targetTokens*model.ApproxBytesPerToken)
-	if len(text) <= limit {
-		return msg
-	}
 	suffix := "\n[truncated after compaction]"
-	trimmed := text[:max(0, limit-len(suffix))]
+	if limit <= len(suffix) {
+		return model.TextMessage(msg.Role, truncateUTF8Bytes(text, limit))
+	}
+	maxBody := limit - len(suffix)
+	trimmed := truncateUTF8Bytes(text, maxBody)
 	trimmed = strings.TrimRight(trimmed, " \n\t")
 	if trimmed == "" {
-		trimmed = text[:min(len(text), limit)]
+		trimmed = truncateUTF8Bytes(text, maxBody)
 	}
 	return model.TextMessage(msg.Role, trimmed+suffix)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

@@ -78,13 +78,8 @@ func (h *Host) NewSession(ctx context.Context, parentSession string) error {
 		return err
 	}
 	if parentSession != "" {
-		header := runtime.Manager.lines[0]
-		header.ParentSession = parentSession
-		runtime.Manager.lines[0] = header
-		if runtime.Manager.persist {
-			if err := rewriteLines(runtime.Manager.sessionFile, runtime.Manager.lines); err != nil {
-				return err
-			}
+		if err := runtime.Manager.setParentSession(parentSession); err != nil {
+			return err
 		}
 	}
 	h.state = runtime
@@ -114,7 +109,9 @@ func (h *Host) ImportFromJSONL(ctx context.Context, path string) error {
 }
 
 func NavigateTree(ctx context.Context, manager *Manager, targetID string, summarize bool, gateway model.Client, modelID string) (Context, error) {
-	_ = ctx
+	if err := ctx.Err(); err != nil {
+		return Context{}, err
+	}
 	oldLeaf := manager.LeafID()
 	if !summarize {
 		if err := manager.MoveLeaf(targetID); err != nil {
@@ -122,7 +119,7 @@ func NavigateTree(ctx context.Context, manager *Manager, targetID string, summar
 		}
 		return manager.BuildContext(), nil
 	}
-	summary, err := GenerateBranchSummary(context.Background(), manager, oldLeaf, targetID, gateway, modelID)
+	summary, err := GenerateBranchSummary(ctx, manager, oldLeaf, targetID, gateway, modelID)
 	if err != nil {
 		return Context{}, err
 	}

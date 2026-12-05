@@ -63,13 +63,18 @@ func TestPlanPersistenceAndCompaction(t *testing.T) {
 		t.Fatalf("DropTurns = %d", compaction.DropTurns)
 	}
 
+	emptyTokenCompaction := PlanCompaction(cfg, nil, 1000)
+	if emptyTokenCompaction.ShouldCompact || emptyTokenCompaction.Reason != "token_threshold" {
+		t.Fatalf("empty token compaction = %#v", emptyTokenCompaction)
+	}
+
 	tokenCompaction := PlanCompaction(cfg, transcript[:2], 1000)
-	if tokenCompaction.ShouldCompact || tokenCompaction.Reason != "token_threshold" {
-		t.Fatalf("token compaction = %#v", tokenCompaction)
+	if !tokenCompaction.ShouldCompact || tokenCompaction.Reason != "token_threshold" || tokenCompaction.DropTurns != 1 || tokenCompaction.KeepTurns != 1 {
+		t.Fatalf("token compaction (<= keepTurns) = %#v", tokenCompaction)
 	}
 
 	tokenCompaction = PlanCompaction(cfg, transcript, 1000)
-	if !tokenCompaction.ShouldCompact || tokenCompaction.Reason != "token_threshold" {
+	if !tokenCompaction.ShouldCompact || tokenCompaction.Reason != "token_threshold" || tokenCompaction.DropTurns != 2 || tokenCompaction.KeepTurns != 2 {
 		t.Fatalf("token compaction = %#v", tokenCompaction)
 	}
 }
