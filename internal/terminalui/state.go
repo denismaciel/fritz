@@ -69,36 +69,29 @@ func (s State) Apply(event agent.Event) State {
 	next := s.clone()
 	switch event.Kind {
 	case agent.EventReasoningStarted:
-		next.upsert(Item{
-			ID:    event.MessageID,
-			Kind:  ItemReasoning,
-			Title: "reasoning",
-		})
+		next.startOrAppendBlock(event.MessageID, ItemReasoning, "reasoning")
 	case agent.EventReasoningDelta:
-		item := next.item(event.MessageID, ItemReasoning)
-		item.Text += event.TextDelta
-		next.upsert(item)
+		next.appendBlockDelta(event.MessageID, ItemReasoning, "reasoning", event.TextDelta)
 	case agent.EventReasoningCompleted:
-		item := next.item(event.MessageID, ItemReasoning)
-		item.Done = true
-		next.upsert(item)
+		next.completeBlock(event.MessageID, ItemReasoning, "")
 	case agent.EventTextDelta:
-		item := next.item(event.MessageID, ItemAssistant)
-		item.Text += event.TextDelta
-		next.upsert(item)
+		next.appendBlockDelta(event.MessageID, ItemAssistant, "", event.TextDelta)
 	case agent.EventMessageCompleted:
-		item := next.item(event.MessageID, ItemAssistant)
-		if item.Text == "" && event.Message != nil {
-			item.Text = event.Message.Text()
+		text := ""
+		if event.Message != nil {
+			text = event.Message.Text()
 		}
-		item.Done = true
-		next.upsert(item)
+		next.completeBlock(event.MessageID, ItemAssistant, text)
 	case agent.EventToolCallStarted:
-		item := next.item(event.ToolCall.ID, ItemTool)
+		next.closeOpenTailBlock()
+		callID := toolCallID(event, len(next.Items)+1)
+		item := next.item(callID, ItemTool)
 		item.Title = renderToolTitle(event.ToolCall)
 		next.upsert(item)
 	case agent.EventToolCallCompleted:
-		item := next.item(event.ToolCall.ID, ItemTool)
+		next.closeOpenTailBlock()
+		callID := toolCallID(event, len(next.Items)+1)
+		item := next.item(callID, ItemTool)
 		item.Title = renderToolTitle(event.ToolCall)
 		if event.ToolResult != nil {
 			item.Text = event.ToolResult.Text()
@@ -110,13 +103,22 @@ func (s State) Apply(event agent.Event) State {
 		item.Done = true
 		next.upsert(item)
 	case agent.EventRunFailed, agent.EventRunCanceled:
+		next.closeOpenTailBlock()
+		statusID := event.ID
+		if statusID == "" {
+			statusID = fmt.Sprintf("status-%03d", len(next.Items)+1)
+		}
+		text := event.Error
+		if text == "" && event.Kind == agent.EventRunCanceled {
+			text = "canceled"
+		}
 		next.append(Item{
-			ID:    event.ID,
+			ID:    statusID,
 			Kind:  ItemStatus,
 			Title: "error",
-			Text:  event.Error,
+			Text:  text,
 			Done:  true,
-			Error: event.Error,
+			Error: text,
 		})
 	}
 	return next
@@ -176,6 +178,122 @@ func (s *State) item(id string, kind ItemKind) Item {
 	return Item{ID: id, Kind: kind}
 }
 
+func blockKey(kind ItemKind, messageID string) string {
+	return string(kind) + ":" + messageID
+}
+
+func (s *State) newBlockID(kind ItemKind, messageID string) string {
+	base := messageID
+	if base == "" {
+		base = fmt.Sprintf("%s-%03d", kind, len(s.Items)+1)
+	}
+	if _, exists := s.index[base]; !exists {
+		return base
+	}
+	return fmt.Sprintf("%s#%d", base, len(s.Items)+1)
+}
+
+func (s *State) activeTailBlock(messageID string, kind ItemKind) (int, bool) {
+	if len(s.Items) == 0 {
+		return -1, false
+	}
+	tail := len(s.Items) - 1
+	item := s.Items[tail]
+	if item.Kind != kind || item.Done {
+		return -1, false
+	}
+	if messageID == "" {
+		return tail, true
+	}
+	if idx, ok := s.index[blockKey(kind, messageID)]; ok && idx == tail {
+		return tail, true
+	}
+	return -1, false
+}
+
+func (s *State) startOrAppendBlock(messageID string, kind ItemKind, title string) {
+	if _, ok := s.activeTailBlock(messageID, kind); ok {
+		return
+	}
+	item := Item{
+		ID:    s.newBlockID(kind, messageID),
+		Kind:  kind,
+		Title: title,
+	}
+	s.append(item)
+	if messageID != "" {
+		s.index[blockKey(kind, messageID)] = len(s.Items) - 1
+	}
+}
+
+func (s *State) appendBlockDelta(messageID string, kind ItemKind, title string, delta string) {
+	if idx, ok := s.activeTailBlock(messageID, kind); ok {
+		s.Items[idx].Text += delta
+		return
+	}
+	item := Item{
+		ID:    s.newBlockID(kind, messageID),
+		Kind:  kind,
+		Title: title,
+		Text:  delta,
+	}
+	s.append(item)
+	if messageID != "" {
+		s.index[blockKey(kind, messageID)] = len(s.Items) - 1
+	}
+}
+
+func (s *State) completeBlock(messageID string, kind ItemKind, fallbackText string) {
+	if idx, ok := s.activeTailBlock(messageID, kind); ok {
+		if s.Items[idx].Text == "" && fallbackText != "" {
+			s.Items[idx].Text = fallbackText
+		}
+		s.Items[idx].Done = true
+		return
+	}
+	if fallbackText != "" {
+		item := Item{
+			ID:   s.newBlockID(kind, messageID),
+			Kind: kind,
+			Text: fallbackText,
+			Done: true,
+		}
+		s.append(item)
+		if messageID != "" {
+			s.index[blockKey(kind, messageID)] = len(s.Items) - 1
+		}
+		return
+	}
+	if messageID != "" {
+		if idx, ok := s.index[blockKey(kind, messageID)]; ok && idx < len(s.Items) && s.Items[idx].Kind == kind {
+			s.Items[idx].Done = true
+		}
+	}
+}
+
+func (s *State) closeOpenTailBlock() {
+	if len(s.Items) == 0 {
+		return
+	}
+	tail := &s.Items[len(s.Items)-1]
+	if (tail.Kind == ItemAssistant || tail.Kind == ItemReasoning) && !tail.Done {
+		tail.Done = true
+	}
+}
+
+func toolCallID(event agent.Event, seq int) string {
+	if event.ToolCall != nil && event.ToolCall.ID != "" {
+		return event.ToolCall.ID
+	}
+	if event.MessageID != "" {
+		return event.MessageID
+	}
+	if event.ID != "" {
+		return event.ID
+	}
+	return fmt.Sprintf("tool-%03d", seq)
+}
+
 func renderToolTitle(call *tool.Call) string {
 	if call == nil {
 		return "tool"
@@ -225,10 +343,11 @@ func previewToolResult(result tool.Result) (string, bool) {
 		return "", false
 	}
 	const maxPreview = 160
-	if len(text) <= maxPreview {
+	runes := []rune(text)
+	if len(runes) <= maxPreview {
 		return text, false
 	}
-	return text[:maxPreview] + "...", false
+	return string(runes[:maxPreview]) + "...", false
 }
 
 func toolDiffPreview(result tool.Result) string {

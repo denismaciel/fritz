@@ -4,17 +4,24 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 )
+
+const DefaultMaxEventBytes = 16 * 1024 * 1024
+
+var ErrEventTooLarge = errors.New("sse event exceeds maximum size")
 
 type Event struct {
 	Data string
 }
 
 func WriteData(w io.Writer, data string) error {
-	for _, line := range strings.Split(data, "\n") {
+	normalized := strings.ReplaceAll(data, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	for _, line := range strings.Split(normalized, "\n") {
 		if _, err := fmt.Fprintf(w, "data: %s\n", line); err != nil {
 			return err
 		}
@@ -36,9 +43,17 @@ func WriteDone(w io.Writer) error {
 }
 
 func Read(r io.Reader, emit func(Event) error) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	return ReadWithMaxEventBytes(r, DefaultMaxEventBytes, emit)
+}
+
+func ReadWithMaxEventBytes(r io.Reader, maxBytes int, emit func(Event) error) error {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxEventBytes
+	}
+	br := bufio.NewReaderSize(r, 64*1024)
+	maxLineBytes := maxBytes + 64
 	var data bytes.Buffer
+
 	flush := func() error {
 		if data.Len() == 0 {
 			return nil
@@ -47,8 +62,19 @@ func Read(r io.Reader, emit func(Event) error) error {
 		data.Reset()
 		return emit(Event{Data: text})
 	}
-	for scanner.Scan() {
-		line := scanner.Text()
+
+	for {
+		line, complete, err := readLineBounded(br, maxLineBytes)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				// Per the SSE spec, discard any incomplete/unterminated frame at EOF.
+				return nil
+			}
+			return fmt.Errorf("read sse stream: %w", err)
+		}
+		if !complete {
+			return nil
+		}
 		if line == "" {
 			if err := flush(); err != nil {
 				return err
@@ -60,11 +86,35 @@ func Read(r io.Reader, emit func(Event) error) error {
 		}
 		value := strings.TrimPrefix(line, "data:")
 		value = strings.TrimPrefix(value, " ")
+		if data.Len()+len(value) > maxBytes {
+			return fmt.Errorf("read sse stream: %w", ErrEventTooLarge)
+		}
 		data.WriteString(value)
 		data.WriteByte('\n')
 	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("read sse stream: %w", err)
+}
+
+func readLineBounded(br *bufio.Reader, maxLineBytes int) (string, bool, error) {
+	var line []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(frag) > 0 {
+			if len(line)+len(frag) > maxLineBytes {
+				return "", false, ErrEventTooLarge
+			}
+			line = append(line, frag...)
+		}
+		if err == nil {
+			line = bytes.TrimSuffix(line, []byte("\n"))
+			line = bytes.TrimSuffix(line, []byte("\r"))
+			return string(line), true, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return "", false, io.EOF
+		}
+		return "", false, err
 	}
-	return flush()
 }

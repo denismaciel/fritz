@@ -3,8 +3,10 @@ package terminalui
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"fritz/internal/agent"
+	"fritz/internal/model"
 	"fritz/internal/tool"
 )
 
@@ -167,5 +169,116 @@ func TestRenderItemWrapsToolPreview(t *testing.T) {
 
 	if !strings.Contains(rendered, "\n") {
 		t.Fatalf("rendered = %q", rendered)
+	}
+}
+
+func TestStateApplyMultiStepToolOrderingSameMessageID(t *testing.T) {
+	state := NewState()
+	const msgID = "run-1-assistant"
+
+	state = state.Apply(agent.Event{
+		Kind:      agent.EventTextDelta,
+		MessageID: msgID,
+		TextDelta: "checking...",
+	})
+	state = state.Apply(agent.Event{
+		Kind:      agent.EventToolCallStarted,
+		MessageID: msgID,
+		ToolCall:  &tool.Call{ID: "call-1", Name: "read", Args: map[string]any{"path": "README.md"}},
+	})
+	state = state.Apply(agent.Event{
+		Kind:       agent.EventToolCallCompleted,
+		MessageID:  msgID,
+		ToolCall:   &tool.Call{ID: "call-1", Name: "read", Args: map[string]any{"path": "README.md"}},
+		ToolResult: &tool.Result{Name: "read", Parts: []tool.ContentPart{tool.TextPart("ok")}},
+	})
+	state = state.Apply(agent.Event{
+		Kind:      agent.EventStepFinished,
+		MessageID: msgID,
+	})
+	state = state.Apply(agent.Event{
+		Kind:      agent.EventTextDelta,
+		MessageID: msgID,
+		TextDelta: "done",
+	})
+	state = state.Apply(agent.Event{
+		Kind:      agent.EventMessageCompleted,
+		MessageID: msgID,
+	})
+
+	if len(state.Items) != 3 {
+		t.Fatalf("len(Items) = %d, want 3: %#v", len(state.Items), state.Items)
+	}
+	if state.Items[0].Kind != ItemAssistant || state.Items[0].Text != "checking..." {
+		t.Fatalf("Items[0] = %#v, want assistant 'checking...'", state.Items[0])
+	}
+	if state.Items[1].Kind != ItemTool {
+		t.Fatalf("Items[1] = %#v, want tool", state.Items[1])
+	}
+	if state.Items[2].Kind != ItemAssistant || state.Items[2].Text != "done" || !state.Items[2].Done {
+		t.Fatalf("Items[2] = %#v, want done assistant 'done'", state.Items[2])
+	}
+}
+
+func TestStateApplyNonStreamedMessageCompletedAfterTool(t *testing.T) {
+	state := NewState()
+	const msgID = "run-1-assistant"
+	step1 := model.TextMessage(model.ModelRole, "step one")
+	step2 := model.TextMessage(model.ModelRole, "step two")
+
+	state = state.Apply(agent.Event{
+		Kind:      agent.EventMessageCompleted,
+		MessageID: msgID,
+		Message:   &step1,
+	})
+	state = state.Apply(agent.Event{
+		Kind:     agent.EventToolCallCompleted,
+		ToolCall: &tool.Call{ID: "call-1", Name: "ls"},
+	})
+	state = state.Apply(agent.Event{
+		Kind:      agent.EventMessageCompleted,
+		MessageID: msgID,
+		Message:   &step2,
+	})
+
+	if len(state.Items) != 3 {
+		t.Fatalf("len(Items) = %d, want 3: %#v", len(state.Items), state.Items)
+	}
+	if state.Items[0].Text != "step one" || state.Items[1].Kind != ItemTool || state.Items[2].Text != "step two" {
+		t.Fatalf("Items = %#v", state.Items)
+	}
+}
+
+func TestStateApplyNilToolCallDoesNotPanic(t *testing.T) {
+	state := NewState()
+	state = state.Apply(agent.Event{
+		ID:   "evt-1",
+		Kind: agent.EventToolCallStarted,
+	})
+	state = state.Apply(agent.Event{
+		ID:         "evt-1",
+		Kind:       agent.EventToolCallCompleted,
+		ToolResult: &tool.Result{Name: "read", Parts: []tool.ContentPart{tool.TextPart("ok")}},
+	})
+	if len(state.Items) != 1 || state.Items[0].Kind != ItemTool {
+		t.Fatalf("Items = %#v", state.Items)
+	}
+}
+
+func TestPreviewToolResultTruncatesUTF8ByRune(t *testing.T) {
+	// 200 multi-byte runes (3 bytes each = 600 bytes)
+	raw := strings.Repeat("語", 200)
+	preview, isDiff := previewToolResult(tool.Result{
+		Name:  "read",
+		Parts: []tool.ContentPart{tool.TextPart(raw)},
+	})
+	if isDiff {
+		t.Fatal("expected isDiff=false")
+	}
+	if !utf8.ValidString(preview) {
+		t.Fatalf("preview is invalid UTF-8: %q", preview)
+	}
+	if got := len([]rune(preview)); got != 163 {
+		t.Fatalf("rune len = %d, want 163 (160 + '...')", got)
 	}
 }
