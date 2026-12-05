@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
+	"fritz/internal/httpx"
 	"fritz/internal/model"
 	"fritz/internal/provider"
 	"fritz/internal/tool"
@@ -66,6 +68,8 @@ type partialToolCall struct {
 	callID       string
 	name         string
 	argumentsRaw string
+	outIndex     int
+	hasOutIndex  bool
 }
 
 func WithEndpoint(endpoint string) Option {
@@ -90,7 +94,7 @@ func NewClient(resolveAuth AuthFunc, options ...Option) Client {
 	client := Client{
 		resolveAuth: resolveAuth,
 		endpoint:    defaultEndpoint,
-		httpClient:  http.DefaultClient,
+		httpClient:  httpx.NewStreamingClient(httpx.DefaultHeaderTimeout),
 	}
 	for _, option := range options {
 		option(&client)
@@ -132,14 +136,21 @@ func (c Client) StreamGenerate(ctx context.Context, req model.Request, emit func
 	if httpReq.Header.Get("OpenAI-Beta") == "" {
 		httpReq.Header.Set("OpenAI-Beta", "responses=experimental")
 	}
-	resp, err := c.httpClient.Do(httpReq)
+	httpClient := c.httpClient
+	if httpClient == nil {
+		httpClient = httpx.NewStreamingClient(httpx.DefaultHeaderTimeout)
+	}
+	resp, err := httpClient.Do(httpReq)
 	if err != nil {
 		return model.Response{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return model.Response{}, fmt.Errorf("codex request failed: %s", strings.TrimSpace(string(data)))
+		snippet := httpx.ReadErrorSnippet(resp.Body, 4096)
+		if snippet != "" {
+			return model.Response{}, fmt.Errorf("codex request failed: %s: %s", resp.Status, snippet)
+		}
+		return model.Response{}, fmt.Errorf("codex request failed: %s", resp.Status)
 	}
 	return decodeSSE(resp.Body, emit)
 }
@@ -223,9 +234,20 @@ func buildInput(messages []model.Message) []any {
 		switch msg.Role {
 		case model.UserRole:
 			userParts := make([]map[string]any, 0, len(msg.Parts))
+			flushUser := func() {
+				if len(userParts) == 0 {
+					return
+				}
+				out = append(out, map[string]any{
+					"role":    "user",
+					"content": userParts,
+				})
+				userParts = nil
+			}
 			for _, part := range msg.Parts {
 				switch {
 				case part.ToolResult != nil:
+					flushUser()
 					out = append(out, map[string]any{
 						"type":    "function_call_output",
 						"call_id": part.ToolResult.CallID,
@@ -244,14 +266,28 @@ func buildInput(messages []model.Message) []any {
 					})
 				}
 			}
-			if len(userParts) > 0 {
-				out = append(out, map[string]any{
-					"role":    "user",
-					"content": userParts,
-				})
-			}
+			flushUser()
 		case model.ModelRole:
 			assistantParts := make([]map[string]any, 0, len(msg.Parts))
+			msgSeq := 0
+			flushAssistant := func() {
+				if len(assistantParts) == 0 {
+					return
+				}
+				msgID := fmt.Sprintf("msg_%d", index)
+				if msgSeq > 0 {
+					msgID = fmt.Sprintf("msg_%d_%d", index, msgSeq)
+				}
+				msgSeq++
+				out = append(out, map[string]any{
+					"type":    "message",
+					"id":      msgID,
+					"role":    "assistant",
+					"status":  "completed",
+					"content": assistantParts,
+				})
+				assistantParts = nil
+			}
 			for _, part := range msg.Parts {
 				switch {
 				case part.Text != "" && !part.Thought:
@@ -261,42 +297,100 @@ func buildInput(messages []model.Message) []any {
 						"annotations": []any{},
 					})
 				case part.ToolCall != nil:
-					args, _ := json.Marshal(part.ToolCall.Args)
+					flushAssistant()
 					out = append(out, map[string]any{
 						"type":      "function_call",
 						"id":        toolCallItemID(part.ToolCall.ID),
 						"call_id":   part.ToolCall.ID,
 						"name":      part.ToolCall.Name,
-						"arguments": string(args),
+						"arguments": marshalToolArgs(part.ToolCall.Args),
 					})
 				}
 			}
-			if len(assistantParts) > 0 {
-				out = append(out, map[string]any{
-					"type":    "message",
-					"id":      fmt.Sprintf("msg_%d", index),
-					"role":    "assistant",
-					"status":  "completed",
-					"content": assistantParts,
-				})
-			}
+			flushAssistant()
 		}
 	}
 	return out
 }
 
+func marshalToolArgs(args map[string]any) string {
+	if len(args) == 0 {
+		return "{}"
+	}
+	data, err := json.Marshal(args)
+	if err != nil || len(data) == 0 || string(data) == "null" {
+		return "{}"
+	}
+	return string(data)
+}
+
 func buildToolOutput(result tool.Result) any {
-	if text := strings.TrimSpace(result.Text()); text != "" {
+	hasImage := false
+	for _, part := range result.Parts {
+		if part.Kind == tool.ImagePartKind && part.Data != "" && part.MIMEType != "" {
+			hasImage = true
+			break
+		}
+	}
+	if !hasImage {
+		text := strings.TrimSpace(result.Text())
+		if text == "" {
+			text = "(empty tool result)"
+		}
+		if result.IsError && !hasErrorPrefix(text) {
+			return "Error: " + text
+		}
 		return text
 	}
-	if image, ok := result.FirstImage(); ok {
-		return []map[string]any{{
-			"type":      "input_image",
-			"image_url": "data:" + image.MIMEType + ";base64," + image.Data,
-			"detail":    "auto",
-		}}
+
+	items := make([]map[string]any, 0, len(result.Parts)+1)
+	errorMarked := !result.IsError
+	for _, part := range result.Parts {
+		switch part.Kind {
+		case tool.TextPartKind:
+			text := strings.TrimSpace(part.Text)
+			if text == "" {
+				continue
+			}
+			if !errorMarked {
+				if !hasErrorPrefix(text) {
+					text = "Error: " + text
+				}
+				errorMarked = true
+			}
+			items = append(items, map[string]any{
+				"type": "input_text",
+				"text": text,
+			})
+		case tool.ImagePartKind:
+			if part.Data == "" || part.MIMEType == "" {
+				continue
+			}
+			items = append(items, map[string]any{
+				"type":      "input_image",
+				"image_url": "data:" + part.MIMEType + ";base64," + part.Data,
+				"detail":    "auto",
+			})
+		}
 	}
-	return "(empty tool result)"
+	if !errorMarked {
+		items = append([]map[string]any{{
+			"type": "input_text",
+			"text": "Error: tool execution failed",
+		}}, items...)
+	}
+	if len(items) == 0 {
+		if result.IsError {
+			return "Error: (empty tool result)"
+		}
+		return "(empty tool result)"
+	}
+	return items
+}
+
+func hasErrorPrefix(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	return strings.HasPrefix(lower, "error:") || strings.HasPrefix(lower, "error ")
 }
 
 func toolCallItemID(callID string) string {
@@ -335,19 +429,88 @@ func resolveCodexURL(endpoint string) string {
 	}
 }
 
+type sseState struct {
+	response         model.Response
+	textBuf          strings.Builder
+	reasoningBuf     strings.Builder
+	toolsByItemID    map[string]*partialToolCall
+	toolsByOutIndex  map[int]*partialToolCall
+	activeTools      map[*partialToolCall]struct{}
+	completed        bool
+	sawMessageItem   bool
+	currentReasoning bool
+}
+
+func newSSEState() *sseState {
+	return &sseState{
+		response:        model.Response{Message: model.Message{Role: model.ModelRole}},
+		toolsByItemID:   map[string]*partialToolCall{},
+		toolsByOutIndex: map[int]*partialToolCall{},
+		activeTools:     map[*partialToolCall]struct{}{},
+	}
+}
+
+func (s *sseState) registerTool(pt *partialToolCall) {
+	s.activeTools[pt] = struct{}{}
+	if pt.id != "" {
+		s.toolsByItemID[pt.id] = pt
+	}
+	if pt.hasOutIndex {
+		s.toolsByOutIndex[pt.outIndex] = pt
+	}
+}
+
+func (s *sseState) removeTool(pt *partialToolCall) {
+	if pt == nil {
+		return
+	}
+	delete(s.activeTools, pt)
+	if pt.id != "" && s.toolsByItemID[pt.id] == pt {
+		delete(s.toolsByItemID, pt.id)
+	}
+	if pt.hasOutIndex && s.toolsByOutIndex[pt.outIndex] == pt {
+		delete(s.toolsByOutIndex, pt.outIndex)
+	}
+}
+
+func (s *sseState) lookupTool(event map[string]any, item map[string]any) (*partialToolCall, error) {
+	itemID := stringValue(event["item_id"])
+	if itemID == "" && item != nil {
+		itemID = stringValue(item["id"])
+	}
+	if itemID != "" {
+		if pt, ok := s.toolsByItemID[itemID]; ok {
+			return pt, nil
+		}
+	}
+	outIdx, hasOutIdx := intValue(event["output_index"])
+	if hasOutIdx {
+		if pt, ok := s.toolsByOutIndex[outIdx]; ok {
+			return pt, nil
+		}
+	}
+	if itemID == "" && !hasOutIdx {
+		if len(s.activeTools) == 1 {
+			for pt := range s.activeTools {
+				return pt, nil
+			}
+		}
+		if len(s.activeTools) > 1 {
+			return nil, errors.New("ambiguous codex function_call_arguments event without item_id or output_index")
+		}
+	}
+	return nil, nil
+}
+
 func decodeSSE(body io.Reader, emit func(model.StreamEvent) error) (model.Response, error) {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineBytes)
 	var chunk []string
-	response := model.Response{Message: model.Message{Role: model.ModelRole}}
-	var textBuf strings.Builder
-	var reasoningBuf strings.Builder
-	var currentTool *partialToolCall
-	var currentReasoning bool
+	state := newSSEState()
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" {
-			if err := consumeSSEChunk(chunk, emit, &response, &textBuf, &reasoningBuf, &currentTool, &currentReasoning); err != nil {
+			if err := consumeSSEChunk(chunk, emit, state); err != nil {
 				return model.Response{}, err
 			}
 			chunk = chunk[:0]
@@ -355,32 +518,37 @@ func decodeSSE(body io.Reader, emit func(model.StreamEvent) error) (model.Respon
 		}
 		chunk = append(chunk, line)
 	}
-	if len(chunk) > 0 {
-		if err := consumeSSEChunk(chunk, emit, &response, &textBuf, &reasoningBuf, &currentTool, &currentReasoning); err != nil {
-			return model.Response{}, err
-		}
-	}
 	if err := scanner.Err(); err != nil {
 		return model.Response{}, fmt.Errorf("decode openai codex sse stream: %w", err)
 	}
-	response.Text = textBuf.String()
-	if response.Text == "" {
-		response.Text = response.Message.Text()
+	if len(chunk) > 0 {
+		if err := consumeSSEChunk(chunk, emit, state); err != nil {
+			return model.Response{}, err
+		}
 	}
-	if reasoningBuf.Len() > 0 {
-		response.Message.Parts = append([]model.Part{{Text: reasoningBuf.String(), Thought: true}}, response.Message.Parts...)
+	if !state.completed {
+		return model.Response{}, errors.New("codex sse stream ended before completion")
 	}
-	return response, nil
+	if len(state.activeTools) > 0 {
+		return model.Response{}, errors.New("codex sse stream ended with incomplete tool call")
+	}
+	if state.textBuf.Len() > 0 && !state.sawMessageItem {
+		state.response.Message.Parts = append(state.response.Message.Parts, model.Part{Text: state.textBuf.String()})
+	}
+	state.response.Text = state.textBuf.String()
+	if state.response.Text == "" {
+		state.response.Text = state.response.Message.Text()
+	}
+	if state.reasoningBuf.Len() > 0 {
+		state.response.Message.Parts = append([]model.Part{{Text: state.reasoningBuf.String(), Thought: true}}, state.response.Message.Parts...)
+	}
+	return state.response, nil
 }
 
 func consumeSSEChunk(
 	lines []string,
 	emit func(model.StreamEvent) error,
-	response *model.Response,
-	textBuf *strings.Builder,
-	reasoningBuf *strings.Builder,
-	currentTool **partialToolCall,
-	currentReasoning *bool,
+	state *sseState,
 ) error {
 	if len(lines) == 0 {
 		return nil
@@ -396,11 +564,12 @@ func consumeSSEChunk(
 	}
 	payload := strings.Join(dataLines, "\n")
 	if payload == "[DONE]" {
+		state.completed = true
 		return nil
 	}
 	var event map[string]any
 	if err := json.Unmarshal([]byte(payload), &event); err != nil {
-		return err
+		return fmt.Errorf("decode codex sse event: %w", err)
 	}
 	eventType, _ := event["type"].(string)
 	switch eventType {
@@ -409,36 +578,67 @@ func consumeSSEChunk(
 	case "response.failed":
 		if resp, _ := event["response"].(map[string]any); resp != nil {
 			if errPayload, _ := resp["error"].(map[string]any); errPayload != nil {
-				if message, _ := errPayload["message"].(string); message != "" {
+				if message := nestedErrorMessage(errPayload); message != "" {
 					return errorsNew(message)
 				}
 			}
 		}
 		return errorsNew("codex response failed")
+	case "response.incomplete":
+		if reason := codexIncompleteReason(event); reason != "" {
+			return fmt.Errorf("codex response incomplete: %s", reason)
+		}
+		return errors.New("codex response incomplete")
+	case "response.completed", "response.done":
+		if resp, _ := event["response"].(map[string]any); resp != nil {
+			status := strings.TrimSpace(stringValue(resp["status"]))
+			switch status {
+			case "failed":
+				if errPayload, _ := resp["error"].(map[string]any); errPayload != nil {
+					if message := nestedErrorMessage(errPayload); message != "" {
+						return errorsNew(message)
+					}
+				}
+				return errorsNew("codex response failed")
+			case "incomplete":
+				if reason := codexIncompleteReason(event); reason != "" {
+					return fmt.Errorf("codex response incomplete: %s", reason)
+				}
+				return errors.New("codex response incomplete")
+			}
+			if usage := extractCodexUsage(resp["usage"]); usage != nil {
+				state.response.Usage = usage
+			}
+		}
+		state.completed = true
 	case "response.output_item.added":
 		item, _ := event["item"].(map[string]any)
 		itemType, _ := item["type"].(string)
 		switch itemType {
 		case "reasoning":
-			*currentReasoning = true
+			state.currentReasoning = true
 		case "function_call":
-			*currentTool = &partialToolCall{
+			outIdx, hasOutIdx := intValue(event["output_index"])
+			pt := &partialToolCall{
 				id:           stringValue(item["id"]),
 				callID:       stringValue(item["call_id"]),
 				name:         stringValue(item["name"]),
 				argumentsRaw: stringValue(item["arguments"]),
+				outIndex:     outIdx,
+				hasOutIndex:  hasOutIdx,
 			}
+			state.registerTool(pt)
 		}
 	case "response.reasoning_summary_text.delta":
 		delta := stringValue(event["delta"])
-		reasoningBuf.WriteString(delta)
+		state.reasoningBuf.WriteString(delta)
 		if emit != nil {
 			if err := emit(model.StreamEvent{ReasoningDelta: delta}); err != nil {
 				return err
 			}
 		}
 	case "response.reasoning_summary_part.done":
-		reasoningBuf.WriteString("\n\n")
+		state.reasoningBuf.WriteString("\n\n")
 		if emit != nil {
 			if err := emit(model.StreamEvent{ReasoningDelta: "\n\n"}); err != nil {
 				return err
@@ -446,20 +646,40 @@ func consumeSSEChunk(
 		}
 	case "response.output_text.delta", "response.refusal.delta":
 		delta := stringValue(event["delta"])
-		textBuf.WriteString(delta)
+		state.textBuf.WriteString(delta)
 		if emit != nil {
 			if err := emit(model.StreamEvent{TextDelta: delta}); err != nil {
 				return err
 			}
 		}
 	case "response.function_call_arguments.delta":
-		if *currentTool != nil {
-			(*currentTool).argumentsRaw += stringValue(event["delta"])
+		pt, err := state.lookupTool(event, nil)
+		if err != nil {
+			return err
+		}
+		if pt == nil {
+			itemID := stringValue(event["item_id"])
+			outIdx, hasOutIdx := intValue(event["output_index"])
+			if itemID != "" || hasOutIdx {
+				pt = &partialToolCall{
+					id:          itemID,
+					outIndex:    outIdx,
+					hasOutIndex: hasOutIdx,
+				}
+				state.registerTool(pt)
+			}
+		}
+		if pt != nil {
+			pt.argumentsRaw += stringValue(event["delta"])
 		}
 	case "response.function_call_arguments.done":
-		if *currentTool != nil {
+		pt, err := state.lookupTool(event, nil)
+		if err != nil {
+			return err
+		}
+		if pt != nil {
 			if arguments := stringValue(event["arguments"]); arguments != "" {
-				(*currentTool).argumentsRaw = arguments
+				pt.argumentsRaw = arguments
 			}
 		}
 	case "response.output_item.done":
@@ -469,18 +689,77 @@ func consumeSSEChunk(
 		case "message":
 			text := joinedOutputText(item)
 			if text != "" {
-				response.Message.Parts = append(response.Message.Parts, model.Part{Text: text})
+				state.sawMessageItem = true
+				state.response.Message.Parts = append(state.response.Message.Parts, model.Part{Text: text})
 			}
 		case "function_call":
-			call := partialToolFromItem(item, *currentTool)
-			response.Message.Parts = append(response.Message.Parts, model.Part{ToolCall: &call})
-			response.ToolCalls = append(response.ToolCalls, call)
-			*currentTool = nil
+			pt, err := state.lookupTool(event, item)
+			if err != nil {
+				return err
+			}
+			call, err := partialToolFromItem(item, pt)
+			state.removeTool(pt)
+			if err != nil {
+				return err
+			}
+			state.response.Message.Parts = append(state.response.Message.Parts, model.Part{ToolCall: &call})
+			state.response.ToolCalls = append(state.response.ToolCalls, call)
 		case "reasoning":
-			*currentReasoning = false
+			state.currentReasoning = false
 		}
 	}
 	return nil
+}
+
+func codexIncompleteReason(event map[string]any) string {
+	resp, _ := event["response"].(map[string]any)
+	if resp == nil {
+		return ""
+	}
+	if details, _ := resp["incomplete_details"].(map[string]any); details != nil {
+		if reason := strings.TrimSpace(stringValue(details["reason"])); reason != "" {
+			return reason
+		}
+	}
+	return ""
+}
+
+func extractCodexUsage(raw any) *model.Usage {
+	usageMap, _ := raw.(map[string]any)
+	if len(usageMap) == 0 {
+		return nil
+	}
+	usage := &model.Usage{}
+	if v, ok := intValue(usageMap["input_tokens"]); ok {
+		usage.InputTokens = v
+	}
+	if v, ok := intValue(usageMap["output_tokens"]); ok {
+		usage.OutputTokens = v
+	}
+	if details, _ := usageMap["input_tokens_details"].(map[string]any); details != nil {
+		if v, ok := intValue(details["cached_tokens"]); ok {
+			usage.CachedInputTokens = v
+		}
+	}
+	if details, _ := usageMap["output_tokens_details"].(map[string]any); details != nil {
+		if v, ok := intValue(details["reasoning_tokens"]); ok {
+			usage.ReasoningTokens = v
+		}
+	}
+	return usage
+}
+
+func intValue(value any) (int, bool) {
+	switch v := value.(type) {
+	case float64:
+		return int(v), true
+	case int:
+		return v, true
+	case int64:
+		return int(v), true
+	default:
+		return 0, false
+	}
 }
 
 func codexErrorMessage(event map[string]any) string {
@@ -510,7 +789,7 @@ func nestedErrorMessage(value any) string {
 	return ""
 }
 
-func partialToolFromItem(item map[string]any, current *partialToolCall) tool.Call {
+func partialToolFromItem(item map[string]any, current *partialToolCall) (tool.Call, error) {
 	call := tool.Call{
 		ID:   stringValue(item["call_id"]),
 		Name: stringValue(item["name"]),
@@ -528,8 +807,21 @@ func partialToolFromItem(item map[string]any, current *partialToolCall) tool.Cal
 			raw = current.argumentsRaw
 		}
 	}
-	_ = json.Unmarshal([]byte(raw), &call.Args)
-	return call
+	if strings.TrimSpace(call.Name) == "" {
+		return tool.Call{}, errors.New("codex function_call missing tool name")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed != "" {
+		var args map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &args); err != nil {
+			return tool.Call{}, fmt.Errorf("decode codex tool %q arguments: %w", call.Name, err)
+		}
+		if args == nil {
+			return tool.Call{}, fmt.Errorf("decode codex tool %q arguments: expected JSON object", call.Name)
+		}
+		call.Args = args
+	}
+	return call, nil
 }
 
 func joinedOutputText(item map[string]any) string {

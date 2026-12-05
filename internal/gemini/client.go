@@ -10,9 +10,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
+	"fritz/internal/httpx"
 	"fritz/internal/logx"
 	"fritz/internal/model"
 	"fritz/internal/tool"
@@ -22,6 +25,7 @@ const (
 	defaultEndpoint = "https://generativelanguage.googleapis.com"
 	defaultModel    = "gemini-3-flash-preview"
 	maxSSELineBytes = 64 * 1024 * 1024
+	maxRetryDelay   = 10 * time.Second
 )
 
 type Client struct {
@@ -29,6 +33,7 @@ type Client struct {
 	endpoint         string
 	model            string
 	httpClient       *http.Client
+	unaryHTTPClient  *http.Client
 	retryMaxAttempts int
 	retryBaseDelay   time.Duration
 }
@@ -44,6 +49,7 @@ func WithEndpoint(endpoint string) Option {
 func WithHTTPClient(httpClient *http.Client) Option {
 	return func(c *Client) {
 		c.httpClient = httpClient
+		c.unaryHTTPClient = httpClient
 	}
 }
 
@@ -69,7 +75,8 @@ func NewClient(apiKey string, options ...Option) Client {
 		apiKey:           apiKey,
 		endpoint:         defaultEndpoint,
 		model:            defaultModel,
-		httpClient:       http.DefaultClient,
+		httpClient:       httpx.NewStreamingClient(httpx.DefaultHeaderTimeout),
+		unaryHTTPClient:  httpx.NewClient(httpx.DefaultTimeout),
 		retryMaxAttempts: 3,
 		retryBaseDelay:   200 * time.Millisecond,
 	}
@@ -79,6 +86,30 @@ func NewClient(apiKey string, options ...Option) Client {
 	}
 
 	return client
+}
+
+func (c Client) unaryClient() *http.Client {
+	if c.unaryHTTPClient != nil {
+		return c.unaryHTTPClient
+	}
+	if c.httpClient != nil {
+		return c.httpClient
+	}
+	return httpx.NewClient(httpx.DefaultTimeout)
+}
+
+func (c Client) streamClient() *http.Client {
+	if c.httpClient != nil {
+		return c.httpClient
+	}
+	return httpx.NewStreamingClient(httpx.DefaultHeaderTimeout)
+}
+
+func (c Client) maxAttempts() int {
+	if c.retryMaxAttempts <= 0 {
+		return 1
+	}
+	return c.retryMaxAttempts
 }
 
 func (c Client) Provider() string {
@@ -109,7 +140,8 @@ func (c Client) Generate(ctx context.Context, req model.Request) (model.Response
 	}
 
 	var lastErr error
-	for attempt := 1; attempt <= c.retryMaxAttempts; attempt++ {
+	maxAttempts := c.maxAttempts()
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		start := time.Now()
 		response, err := c.generateOnce(ctx, req, bodyBytes)
 		if err == nil {
@@ -118,10 +150,11 @@ func (c Client) Generate(ctx context.Context, req model.Request) (model.Response
 		}
 		lastErr = err
 		logger.Warn().Err(err).Int("attempt", attempt).Dur("duration", time.Since(start)).Msg("")
-		if !shouldRetry(err) || attempt == c.retryMaxAttempts {
+		if !shouldRetry(err) || attempt == maxAttempts {
 			return model.Response{}, err
 		}
-		if err := sleepWithContext(ctx, time.Duration(attempt)*c.retryBaseDelay); err != nil {
+		delay := httpx.RetryDelay(attempt-1, c.retryBaseDelay, maxRetryDelay, retryAfterHeader(err))
+		if err := httpx.SleepContext(ctx, delay); err != nil {
 			return model.Response{}, err
 		}
 	}
@@ -137,7 +170,7 @@ func (c Client) generateOnce(ctx context.Context, req model.Request, bodyBytes [
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("x-goog-api-key", c.apiKey)
 
-	resp, err := c.httpClient.Do(httpReq)
+	resp, err := c.unaryClient().Do(httpReq)
 	if err != nil {
 		return model.Response{}, err
 	}
@@ -147,8 +180,12 @@ func (c Client) generateOnce(ctx context.Context, req model.Request, bodyBytes [
 		return model.Response{}, newRequestError("generate", resp)
 	}
 
+	data, err := httpx.ReadAllLimited(resp.Body, maxSSELineBytes)
+	if err != nil {
+		return model.Response{}, fmt.Errorf("read gemini generate response: %w", err)
+	}
 	var payload generateContentResponse
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.Unmarshal(data, &payload); err != nil {
 		return model.Response{}, err
 	}
 	return convertResponse(payload)
@@ -173,9 +210,37 @@ func (c Client) StreamGenerate(
 		return model.Response{}, err
 	}
 
+	var lastErr error
+	maxAttempts := c.maxAttempts()
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		start := time.Now()
+		response, emitted, err := c.streamGenerateOnce(ctx, req, bodyBytes, emit)
+		if err == nil {
+			logger.Info().Int("attempt", attempt).Dur("duration", time.Since(start)).Int("tool_calls", len(response.ToolCalls)).Int("text_len", len(strings.TrimSpace(response.Message.Text()))).Msg("")
+			return response, nil
+		}
+		lastErr = err
+		logger.Warn().Err(err).Int("attempt", attempt).Dur("duration", time.Since(start)).Bool("emitted", emitted).Msg("")
+		if emitted || !shouldRetry(err) || attempt == maxAttempts {
+			return model.Response{}, err
+		}
+		delay := httpx.RetryDelay(attempt-1, c.retryBaseDelay, maxRetryDelay, retryAfterHeader(err))
+		if err := httpx.SleepContext(ctx, delay); err != nil {
+			return model.Response{}, err
+		}
+	}
+	return model.Response{}, lastErr
+}
+
+func (c Client) streamGenerateOnce(
+	ctx context.Context,
+	req model.Request,
+	bodyBytes []byte,
+	emit func(model.StreamEvent) error,
+) (model.Response, bool, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.urlFor(req.ModelID, "streamGenerateContent"), bytes.NewReader(bodyBytes))
 	if err != nil {
-		return model.Response{}, err
+		return model.Response{}, false, err
 	}
 
 	httpReq.Header.Set("Content-Type", "application/json")
@@ -184,25 +249,29 @@ func (c Client) StreamGenerate(
 	query.Set("alt", "sse")
 	httpReq.URL.RawQuery = query.Encode()
 
-	resp, err := c.httpClient.Do(httpReq)
+	resp, err := c.streamClient().Do(httpReq)
 	if err != nil {
-		logger.Error().Err(err).Str("stage", "request").Msg("")
-		return model.Response{}, err
+		return model.Response{}, false, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 300 {
-		err := newRequestError("stream", resp)
-		logger.Error().Err(err).Str("stage", "status").Int("status", resp.StatusCode).Msg("")
-		return model.Response{}, err
+		return model.Response{}, false, newRequestError("stream", resp)
 	}
-	response, err := decodeSSE(resp.Body, emit)
+
+	emitted := false
+	var wrappedEmit func(model.StreamEvent) error
+	if emit != nil {
+		wrappedEmit = func(event model.StreamEvent) error {
+			emitted = true
+			return emit(event)
+		}
+	}
+	response, err := decodeSSE(resp.Body, wrappedEmit)
 	if err != nil {
-		logger.Error().Err(err).Str("stage", "decode").Msg("")
-		return model.Response{}, err
+		return model.Response{}, emitted, err
 	}
-	logger.Info().Int("tool_calls", len(response.ToolCalls)).Int("text_len", len(strings.TrimSpace(response.Message.Text()))).Msg("")
-	return response, nil
+	return response, emitted, nil
 }
 
 func (c Client) urlFor(modelID string, method string) string {
@@ -320,10 +389,17 @@ func buildRequest(req model.Request) requestBody {
 			}
 			parts = append(parts, api)
 		}
-		body.Contents = append(body.Contents, content{
-			Role:  string(message.Role),
-			Parts: parts,
-		})
+		if len(body.Contents) > 0 &&
+			message.Role == model.UserRole &&
+			isToolResultContent(body.Contents[len(body.Contents)-1]) &&
+			isToolResultParts(parts) {
+			body.Contents[len(body.Contents)-1].Parts = append(body.Contents[len(body.Contents)-1].Parts, parts...)
+		} else {
+			body.Contents = append(body.Contents, content{
+				Role:  string(message.Role),
+				Parts: parts,
+			})
+		}
 	}
 
 	if len(req.Tools) > 0 {
@@ -341,6 +417,22 @@ func buildRequest(req model.Request) requestBody {
 	return body
 }
 
+func isToolResultContent(c content) bool {
+	return c.Role == string(model.UserRole) && isToolResultParts(c.Parts)
+}
+
+func isToolResultParts(parts []apiPart) bool {
+	if len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		if part.FunctionResponse == nil {
+			return false
+		}
+	}
+	return true
+}
+
 func firstNonBlank(values ...string) string {
 	for _, value := range values {
 		if strings.TrimSpace(value) != "" {
@@ -355,7 +447,29 @@ type generateContentResponse struct {
 		Content struct {
 			Parts []apiPart `json:"parts"`
 		} `json:"content"`
+		FinishReason string `json:"finishReason,omitempty"`
 	} `json:"candidates"`
+	UsageMetadata *apiUsageMetadata `json:"usageMetadata,omitempty"`
+}
+
+type apiUsageMetadata struct {
+	PromptTokenCount        int `json:"promptTokenCount,omitempty"`
+	CandidatesTokenCount    int `json:"candidatesTokenCount,omitempty"`
+	ThoughtsTokenCount      int `json:"thoughtsTokenCount,omitempty"`
+	CachedContentTokenCount int `json:"cachedContentTokenCount,omitempty"`
+	TotalTokenCount         int `json:"totalTokenCount,omitempty"`
+}
+
+func convertUsage(meta *apiUsageMetadata) *model.Usage {
+	if meta == nil {
+		return nil
+	}
+	return &model.Usage{
+		InputTokens:       meta.PromptTokenCount,
+		OutputTokens:      meta.CandidatesTokenCount,
+		ReasoningTokens:   meta.ThoughtsTokenCount,
+		CachedInputTokens: meta.CachedContentTokenCount,
+	}
 }
 
 func convertResponse(payload generateContentResponse) (model.Response, error) {
@@ -363,7 +477,12 @@ func convertResponse(payload generateContentResponse) (model.Response, error) {
 		return model.Response{}, errors.New("gemini response had no candidates")
 	}
 
-	parts := payload.Candidates[0].Content.Parts
+	candidate := payload.Candidates[0]
+	if err := checkFatalFinishReason(candidate.FinishReason); err != nil {
+		return model.Response{}, err
+	}
+
+	parts := candidate.Content.Parts
 	msgParts := make([]model.Part, 0, len(parts))
 	text := strings.Builder{}
 	toolCalls := make([]tool.Call, 0)
@@ -378,10 +497,14 @@ func convertResponse(payload generateContentResponse) (model.Response, error) {
 			text.WriteString(part.Text)
 		}
 		if part.FunctionCall != nil {
+			args := part.FunctionCall.Args
+			if args == nil {
+				args = map[string]any{}
+			}
 			call := tool.Call{
 				ID:   part.FunctionCall.ID,
 				Name: part.FunctionCall.Name,
-				Args: part.FunctionCall.Args,
+				Args: args,
 			}
 			msgPart.ToolCall = &call
 			toolCalls = append(toolCalls, call)
@@ -390,6 +513,9 @@ func convertResponse(payload generateContentResponse) (model.Response, error) {
 	}
 
 	if len(msgParts) == 0 {
+		if candidate.FinishReason != "" && candidate.FinishReason != "STOP" && candidate.FinishReason != "FINISH_REASON_UNSPECIFIED" {
+			return model.Response{}, fmt.Errorf("gemini response had no parts (finishReason=%s)", candidate.FinishReason)
+		}
 		return model.Response{}, errors.New("gemini response had no parts")
 	}
 
@@ -400,7 +526,17 @@ func convertResponse(payload generateContentResponse) (model.Response, error) {
 		},
 		Text:      text.String(),
 		ToolCalls: toolCalls,
+		Usage:     convertUsage(payload.UsageMetadata),
 	}, nil
+}
+
+func checkFatalFinishReason(reason string) error {
+	switch strings.TrimSpace(reason) {
+	case "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL":
+		return fmt.Errorf("gemini stream terminated with finishReason=%s", reason)
+	default:
+		return nil
+	}
 }
 
 func decodeSSE(body io.Reader, emit func(model.StreamEvent) error) (model.Response, error) {
@@ -410,48 +546,73 @@ func decodeSSE(body io.Reader, emit func(model.StreamEvent) error) (model.Respon
 	var finalText strings.Builder
 	var toolCalls []tool.Call
 	var msgParts []model.Part
+	var usage *model.Usage
+	var finishReason string
+	var sawDone bool
+	var dataLines []string
 
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || !strings.HasPrefix(line, "data:") {
-			continue
+	flushEvent := func() error {
+		if len(dataLines) == 0 {
+			return nil
 		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		payload := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		dataLines = dataLines[:0]
 		if payload == "" {
-			continue
+			return nil
+		}
+		if payload == "[DONE]" {
+			sawDone = true
+			return nil
 		}
 
 		var chunk generateContentResponse
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
-			return model.Response{}, err
+			return fmt.Errorf("decode gemini sse event: %w", err)
 		}
-
+		if chunk.UsageMetadata != nil {
+			usage = convertUsage(chunk.UsageMetadata)
+		}
 		if len(chunk.Candidates) == 0 {
-			continue
+			return nil
+		}
+		candidate := chunk.Candidates[0]
+		if r := strings.TrimSpace(candidate.FinishReason); r != "" && r != "FINISH_REASON_UNSPECIFIED" {
+			finishReason = r
+			if err := checkFatalFinishReason(finishReason); err != nil {
+				return err
+			}
 		}
 
-		for _, part := range chunk.Candidates[0].Content.Parts {
+		for _, part := range candidate.Content.Parts {
 			msgPart := model.Part{
 				Text:             part.Text,
 				Thought:          part.Thought,
 				ThoughtSignature: part.ThoughtSignature,
 			}
 			if part.Text != "" && part.Thought {
-				if err := emit(model.StreamEvent{ReasoningDelta: part.Text}); err != nil {
-					return model.Response{}, err
+				if emit != nil {
+					if err := emit(model.StreamEvent{ReasoningDelta: part.Text}); err != nil {
+						return err
+					}
 				}
 			}
 			if part.Text != "" && !part.Thought {
 				finalText.WriteString(part.Text)
-				if err := emit(model.StreamEvent{TextDelta: part.Text}); err != nil {
-					return model.Response{}, err
+				if emit != nil {
+					if err := emit(model.StreamEvent{TextDelta: part.Text}); err != nil {
+						return err
+					}
 				}
 			}
 			if part.FunctionCall != nil {
+				args := part.FunctionCall.Args
+				if args == nil {
+					args = map[string]any{}
+				}
 				call := tool.Call{
 					ID:   part.FunctionCall.ID,
 					Name: part.FunctionCall.Name,
-					Args: part.FunctionCall.Args,
+					Args: args,
 				}
 				msgPart.ToolCall = &call
 				toolCalls = append(toolCalls, call)
@@ -460,12 +621,37 @@ func decodeSSE(body io.Reader, emit func(model.StreamEvent) error) (model.Respon
 				msgParts = append(msgParts, msgPart)
 			}
 		}
+		return nil
+	}
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			if err := flushEvent(); err != nil {
+				return model.Response{}, err
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			value := strings.TrimPrefix(line, "data:")
+			value = strings.TrimPrefix(value, " ")
+			dataLines = append(dataLines, value)
+		}
 	}
 
 	if err := scanner.Err(); err != nil {
 		return model.Response{}, fmt.Errorf("decode gemini sse stream: %w", err)
 	}
+	if err := flushEvent(); err != nil {
+		return model.Response{}, err
+	}
+	if finishReason == "" && !sawDone {
+		return model.Response{}, errors.New("gemini sse stream ended before finishReason")
+	}
 	if len(msgParts) == 0 {
+		if finishReason != "" && finishReason != "STOP" {
+			return model.Response{}, fmt.Errorf("gemini response had no parts (finishReason=%s)", finishReason)
+		}
 		return model.Response{}, errors.New("gemini response had no parts")
 	}
 
@@ -476,6 +662,7 @@ func decodeSSE(body io.Reader, emit func(model.StreamEvent) error) (model.Respon
 		},
 		Text:      finalText.String(),
 		ToolCalls: toolCalls,
+		Usage:     usage,
 	}, nil
 }
 
@@ -484,6 +671,7 @@ type RequestError struct {
 	StatusCode int
 	Status     string
 	Body       string
+	RetryAfter string
 }
 
 func (e *RequestError) Error() string {
@@ -494,13 +682,21 @@ func (e *RequestError) Error() string {
 }
 
 func newRequestError(operation string, resp *http.Response) error {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	return &RequestError{
 		Operation:  operation,
 		StatusCode: resp.StatusCode,
 		Status:     resp.Status,
-		Body:       strings.TrimSpace(string(body)),
+		Body:       httpx.ReadErrorSnippet(resp.Body, 4096),
+		RetryAfter: resp.Header.Get("Retry-After"),
 	}
+}
+
+func retryAfterHeader(err error) string {
+	var reqErr *RequestError
+	if errors.As(err, &reqErr) {
+		return reqErr.RetryAfter
+	}
+	return ""
 }
 
 func shouldRetry(err error) bool {
@@ -510,21 +706,27 @@ func shouldRetry(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
+	if errors.Is(err, httpx.ErrTooManyRedirects) || errors.Is(err, httpx.ErrBodyTooLarge) {
+		return false
+	}
 	var reqErr *RequestError
 	if errors.As(err, &reqErr) {
 		return reqErr.StatusCode == http.StatusTooManyRequests || reqErr.StatusCode >= 500
 	}
-	var netErr net.Error
-	return errors.As(err, &netErr)
-}
-
-func sleepWithContext(ctx context.Context, delay time.Duration) error {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		if urlErr.Timeout() {
+			return true
+		}
+		return shouldRetry(urlErr.Err)
 	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return netErr.Timeout()
+	}
+	return false
 }
