@@ -5,6 +5,7 @@ import "encoding/json"
 type SocketEnvelope struct {
 	EnvelopeID             string          `json:"envelope_id"`
 	Type                   string          `json:"type"`
+	Reason                 string          `json:"reason,omitempty"`
 	AcceptsResponsePayload bool            `json:"accepts_response_payload"`
 	Payload                json.RawMessage `json:"payload"`
 }
@@ -34,6 +35,7 @@ type Event struct {
 }
 
 type AssistantThreadInfo struct {
+	UserID    string         `json:"user_id,omitempty"`
 	ChannelID string         `json:"channel_id,omitempty"`
 	ThreadTS  string         `json:"thread_ts,omitempty"`
 	Context   map[string]any `json:"context,omitempty"`

@@ -46,6 +46,43 @@ func renderTelegramInlineChildren(parent gast.Node, source []byte) string {
 	return out.String()
 }
 
+func renderTelegramPlainChildren(parent gast.Node, source []byte) string {
+	var out strings.Builder
+	for child := parent.FirstChild(); child != nil; child = child.NextSibling() {
+		out.WriteString(renderTelegramPlainInline(child, source))
+	}
+	return out.String()
+}
+
+func renderTelegramPlainInline(node gast.Node, source []byte) string {
+	switch typed := node.(type) {
+	case *gast.Text:
+		value := string(typed.Segment.Value(source))
+		if typed.HardLineBreak() || typed.SoftLineBreak() {
+			value += "\n"
+		}
+		return value
+	case *gast.String:
+		return string(typed.Value)
+	case *gast.RawHTML:
+		return string(typed.Segments.Value(source))
+	case *gast.Link:
+		label := strings.TrimSpace(renderTelegramPlainChildren(typed, source))
+		if label != "" {
+			return label
+		}
+		return strings.TrimSpace(string(typed.Destination))
+	case *gast.AutoLink:
+		label := strings.TrimSpace(string(typed.Label(source)))
+		if label != "" {
+			return label
+		}
+		return strings.TrimSpace(string(typed.URL(source)))
+	default:
+		return renderTelegramPlainChildren(node, source)
+	}
+}
+
 func renderTelegramInline(node gast.Node, source []byte) string {
 	switch typed := node.(type) {
 	case *gast.Text:
@@ -56,8 +93,10 @@ func renderTelegramInline(node gast.Node, source []byte) string {
 		return value
 	case *gast.String:
 		return escapeTelegramHTML(string(typed.Value))
+	case *gast.RawHTML:
+		return escapeTelegramHTML(string(typed.Segments.Value(source)))
 	case *gast.CodeSpan:
-		return "<code>" + escapeTelegramHTML(renderTelegramInlineChildren(typed, source)) + "</code>"
+		return "<code>" + escapeTelegramHTML(renderTelegramPlainChildren(typed, source)) + "</code>"
 	case *gast.Emphasis:
 		content := strings.TrimSpace(renderTelegramInlineChildren(typed, source))
 		if content == "" {
@@ -112,6 +151,8 @@ func renderTelegramBlock(node gast.Node, source []byte, depth int) string {
 		return renderTelegramCodeBlock(string(typed.Lines().Value(source)), string(typed.Language(source)))
 	case *gast.CodeBlock:
 		return renderTelegramCodeBlock(string(typed.Lines().Value(source)), "")
+	case *gast.HTMLBlock:
+		return escapeTelegramHTML(strings.TrimSuffix(string(typed.Lines().Value(source)), "\n"))
 	case *gast.Blockquote:
 		return renderTelegramBlockquote(typed, source, depth)
 	case *gast.ThematicBreak:
@@ -203,11 +244,18 @@ func renderTelegramTable(node *extast.Table, source []byte) string {
 	for child := node.FirstChild(); child != nil; child = child.NextSibling() {
 		switch typed := child.(type) {
 		case *extast.TableHeader:
-			for row := typed.FirstChild(); row != nil; row = row.NextSibling() {
-				rows = append(rows, renderTelegramTableRow(row, source))
+			if cells := renderTelegramTableCells(typed, source); len(cells) > 0 {
+				rows = append(rows, strings.Join(cells, " | "))
+				sep := make([]string, len(cells))
+				for i := range sep {
+					sep[i] = "---"
+				}
+				rows = append(rows, strings.Join(sep, " | "))
 			}
 		case *extast.TableRow:
-			rows = append(rows, renderTelegramTableRow(typed, source))
+			if cells := renderTelegramTableCells(typed, source); len(cells) > 0 {
+				rows = append(rows, strings.Join(cells, " | "))
+			}
 		}
 	}
 	if len(rows) == 0 {
@@ -216,12 +264,15 @@ func renderTelegramTable(node *extast.Table, source []byte) string {
 	return "<pre>" + escapeTelegramHTML(strings.Join(rows, "\n")) + "</pre>"
 }
 
-func renderTelegramTableRow(node gast.Node, source []byte) string {
+func renderTelegramTableCells(node gast.Node, source []byte) []string {
 	var cells []string
 	for child := node.FirstChild(); child != nil; child = child.NextSibling() {
 		if cell, ok := child.(*extast.TableCell); ok {
-			cells = append(cells, strings.TrimSpace(renderTelegramInlineChildren(cell, source)))
+			value := strings.TrimSpace(renderTelegramPlainChildren(cell, source))
+			value = strings.ReplaceAll(value, "\r\n", " ")
+			value = strings.ReplaceAll(value, "\n", " ")
+			cells = append(cells, value)
 		}
 	}
-	return strings.Join(cells, " | ")
+	return cells
 }

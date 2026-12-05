@@ -3,20 +3,31 @@ package slack
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"fritz/internal/engine"
+	"fritz/internal/httpx"
 	"fritz/internal/ingress"
 	"fritz/internal/logx"
 )
 
-const maxRecentEvents = 500
+const (
+	maxRecentEvents            = 500
+	defaultMaxConcurrentEvents = 8
+	maxArtifactUploadBytes     = 50 * 1024 * 1024 // 50 MiB
+	defaultReconnectBaseDelay  = 500 * time.Millisecond
+	defaultReconnectMaxDelay   = 15 * time.Second
+)
+
+var errSocketDisconnect = errors.New("slack socket disconnect requested")
 
 type Client interface {
 	OpenSocketConnection(context.Context) (*SocketConn, error)
@@ -48,15 +59,79 @@ type Adapter struct {
 	client  Client
 	handler Handler
 	cfg     Config
+
+	mu            sync.Mutex
+	inFlight      map[string]struct{}
+	sem           chan struct{}
+	wg            sync.WaitGroup
+	reconnectBase time.Duration
+	reconnectMax  time.Duration
 }
 
 func NewAdapterWithPaths(paths ingress.StatePaths, client Client, handler Handler, cfg Config) *Adapter {
 	return &Adapter{
-		paths:   paths,
-		client:  client,
-		handler: handler,
-		cfg:     cfg,
+		paths:         paths,
+		client:        client,
+		handler:       handler,
+		cfg:           cfg,
+		inFlight:      map[string]struct{}{},
+		sem:           make(chan struct{}, defaultMaxConcurrentEvents),
+		reconnectBase: defaultReconnectBaseDelay,
+		reconnectMax:  defaultReconnectMaxDelay,
 	}
+}
+
+func (a *Adapter) workerSem() chan struct{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.sem == nil {
+		a.sem = make(chan struct{}, defaultMaxConcurrentEvents)
+	}
+	return a.sem
+}
+
+func (a *Adapter) tryStartEvent(eventID string) bool {
+	if eventID == "" {
+		return true
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.inFlight == nil {
+		a.inFlight = map[string]struct{}{}
+	}
+	if _, active := a.inFlight[eventID]; active {
+		return false
+	}
+	if a.isSeenEvent(eventID) {
+		return false
+	}
+	a.inFlight[eventID] = struct{}{}
+	return true
+}
+
+func (a *Adapter) clearInFlight(eventID string) {
+	if eventID == "" {
+		return
+	}
+	a.mu.Lock()
+	delete(a.inFlight, eventID)
+	a.mu.Unlock()
+}
+
+func (a *Adapter) waitWorkers() {
+	a.wg.Wait()
+}
+
+func (a *Adapter) reconnectDelay(attempt int) time.Duration {
+	base := a.reconnectBase
+	if base <= 0 {
+		base = defaultReconnectBaseDelay
+	}
+	maxDelay := a.reconnectMax
+	if maxDelay <= 0 {
+		maxDelay = defaultReconnectMaxDelay
+	}
+	return httpx.RetryDelay(attempt, base, maxDelay, "")
 }
 
 func (a *Adapter) Run(ctx context.Context) error {
@@ -64,64 +139,122 @@ func (a *Adapter) Run(ctx context.Context) error {
 	if err := ingress.EnsureLayout(a.paths, time.Now().UTC()); err != nil {
 		return err
 	}
+	defer a.waitWorkers()
+
+	attempt := 0
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
 		socket, err := a.client.OpenSocketConnection(ctx)
 		if err != nil {
-			logger.Error().Err(err).Str("event", "slack.socket.open").Msg("")
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil {
 				return nil
-			case <-time.After(time.Second):
-				continue
 			}
+			logger.Error().Err(err).Str("event", "slack.socket.open").Msg("")
+			delay := a.reconnectDelay(attempt)
+			attempt++
+			if err := httpx.SleepContext(ctx, delay); err != nil {
+				return nil
+			}
+			continue
 		}
+		connectedAt := time.Now()
 		err = a.consumeSocket(ctx, socket)
 		_ = socket.Close()
 		if ctx.Err() != nil {
 			return nil
 		}
+		if errors.Is(err, errSocketDisconnect) {
+			attempt = 0
+			logger.Info().Str("event", "slack.socket.disconnect").Msg("reconnecting")
+			continue
+		}
+		if time.Since(connectedAt) >= 10*time.Second {
+			attempt = 0
+		}
 		logger.Error().Err(err).Str("event", "slack.socket.consume").Msg("")
-		select {
-		case <-ctx.Done():
+		delay := a.reconnectDelay(attempt)
+		attempt++
+		if err := httpx.SleepContext(ctx, delay); err != nil {
 			return nil
-		case <-time.After(time.Second):
 		}
 	}
 }
 
 func (a *Adapter) consumeSocket(ctx context.Context, socket *SocketConn) error {
+	logger := logx.Component("slack")
+	sem := a.workerSem()
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
-		envelope, err := socket.ReadEnvelope()
+		envelope, err := socket.ReadEnvelopeContext(ctx)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if errors.Is(err, errMalformedEnvelope) {
+				logger.Error().Err(err).Str("event", "slack.socket.malformed").Msg("")
+				continue
+			}
 			return err
 		}
-		if strings.TrimSpace(envelope.EnvelopeID) != "" {
-			if err := socket.Ack(envelope.EnvelopeID); err != nil {
-				return err
+		switch envelope.Type {
+		case "hello":
+			continue
+		case "disconnect":
+			if id := strings.TrimSpace(envelope.EnvelopeID); id != "" {
+				_ = socket.Ack(id)
 			}
+			return errSocketDisconnect
+		case "events_api":
+			var payload EventsAPIEnvelope
+			if err := json.Unmarshal(envelope.Payload, &payload); err != nil {
+				logger.Error().Err(err).Str("event", "slack.socket.invalid_payload").Msg("")
+				continue
+			}
+			var event Event
+			if len(payload.Event) == 0 || json.Unmarshal(payload.Event, &event) != nil || strings.TrimSpace(event.Type) == "" {
+				logger.Error().Str("event", "slack.socket.invalid_event").Str("event_id", payload.EventID).Msg("")
+				continue
+			}
+			eventID := strings.TrimSpace(payload.EventID)
+			if !a.tryStartEvent(eventID) {
+				if id := strings.TrimSpace(envelope.EnvelopeID); id != "" {
+					if err := socket.Ack(id); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				a.clearInFlight(eventID)
+				return nil
+			}
+			if id := strings.TrimSpace(envelope.EnvelopeID); id != "" {
+				if err := socket.Ack(id); err != nil {
+					<-sem
+					a.clearInFlight(eventID)
+					return err
+				}
+			}
+			a.wg.Add(1)
+			go func(p EventsAPIEnvelope, id string) {
+				defer a.wg.Done()
+				defer func() { <-sem }()
+				defer a.clearInFlight(id)
+				if err := a.handleEventsAPI(ctx, p); err != nil {
+					logger.Error().Err(err).Str("event_id", p.EventID).Msg("")
+					return
+				}
+				_ = a.recordSeenEvent(id)
+			}(payload, eventID)
+		default:
+			logger.Warn().Str("event", "slack.socket.ignored_envelope").Str("type", envelope.Type).Msg("")
 		}
-		if envelope.Type != "events_api" {
-			continue
-		}
-		var payload EventsAPIEnvelope
-		if err := json.Unmarshal(envelope.Payload, &payload); err != nil {
-			continue
-		}
-		if a.isSeenEvent(payload.EventID) {
-			continue
-		}
-		if err := a.handleEventsAPI(ctx, payload); err != nil {
-			logger := logx.Component("slack")
-			logger.Error().Err(err).Str("event_id", payload.EventID).Msg("")
-			continue
-		}
-		_ = a.recordSeenEvent(payload.EventID)
 	}
 }
 
@@ -149,8 +282,8 @@ func (a *Adapter) handleAssistantThreadStarted(ctx context.Context, teamID strin
 	if !a.cfg.Assistant {
 		return nil
 	}
-	ref, routeKey, binding := a.bindingFromAssistantEvent(teamID, raw)
-	if routeKey == "" {
+	userID, ref, routeKey, binding := a.bindingFromAssistantEvent(teamID, raw)
+	if routeKey == "" || !a.allowed(userID, ref.ChannelID) {
 		return nil
 	}
 	if err := a.upsertContext(binding); err != nil {
@@ -160,8 +293,11 @@ func (a *Adapter) handleAssistantThreadStarted(ctx context.Context, teamID strin
 }
 
 func (a *Adapter) handleAssistantThreadContextChanged(_ context.Context, teamID string, raw map[string]any) error {
-	_, routeKey, binding := a.bindingFromAssistantEvent(teamID, raw)
-	if routeKey == "" {
+	if !a.cfg.Assistant {
+		return nil
+	}
+	userID, ref, routeKey, binding := a.bindingFromAssistantEvent(teamID, raw)
+	if routeKey == "" || !a.allowed(userID, ref.ChannelID) {
 		return nil
 	}
 	return a.upsertContext(binding)
@@ -209,7 +345,11 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, teamID string, eventID
 	if rootTS != "" {
 		threadContext, _ = a.buildThreadContext(ctx, event.Channel, rootTS)
 	}
-	artifactDir := filepath.Join(a.paths.SlackDir, "artifacts", sanitizePathPart(eventID))
+	artifactsBase := filepath.Join(a.paths.SlackDir, "artifacts")
+	artifactDir := filepath.Join(artifactsBase, sanitizePathPart(eventID))
+	if !isPathWithinRoot(artifactsBase, artifactDir) {
+		return fmt.Errorf("invalid slack artifact directory for event %q", eventID)
+	}
 	if err := os.MkdirAll(artifactDir, 0o755); err != nil {
 		return err
 	}
@@ -234,7 +374,9 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, teamID string, eventID
 		ref = AssistantThreadRef{ChannelID: event.Channel, ThreadTS: rootTS}
 		_ = a.client.SetStatus(ctx, ref, "Thinking...")
 		defer func() {
-			_ = a.client.SetStatus(context.Background(), ref, "")
+			clearCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = a.client.SetStatus(clearCtx, ref, "")
 		}()
 	}
 	renderer := newFinalRenderer(a.client, event.Channel, rootTS)
@@ -260,18 +402,35 @@ func (a *Adapter) handleMessageEvent(ctx context.Context, teamID string, eventID
 func (a *Adapter) allowed(userID string, channelID string) bool {
 	users, channels, err := a.loadAllowlist()
 	if err != nil {
-		return true
+		logger := logx.Component("slack")
+		logger.Error().Err(err).Str("event", "slack.allowlist.load").Msg("")
+		return false
 	}
 	if len(users) == 0 && len(channels) == 0 {
-		return true
+		return false
 	}
-	if _, ok := users[strings.TrimSpace(userID)]; ok {
-		return true
+	userID = strings.TrimSpace(userID)
+	channelID = strings.TrimSpace(channelID)
+	if len(users) > 0 && len(channels) > 0 {
+		if userID == "" || channelID == "" {
+			return false
+		}
+		_, userOK := users[userID]
+		_, channelOK := channels[channelID]
+		return userOK && channelOK
 	}
-	if _, ok := channels[strings.TrimSpace(channelID)]; ok {
-		return true
+	if len(users) > 0 {
+		if userID == "" {
+			return false
+		}
+		_, ok := users[userID]
+		return ok
 	}
-	return false
+	if channelID == "" {
+		return false
+	}
+	_, ok := channels[channelID]
+	return ok
 }
 
 func (a *Adapter) loadAllowlist() (map[string]struct{}, map[string]struct{}, error) {
@@ -294,8 +453,13 @@ func (a *Adapter) loadAllowlist() (map[string]struct{}, map[string]struct{}, err
 		return nil, nil, err
 	}
 	if exists && state.Version == 0 {
-		state.Version = ingress.CurrentStoreVersion
-		_ = ingress.WriteJSONFileAtomic(a.paths.SlackAllowlistPath, state)
+		_ = ingress.UpdateJSONFile(a.paths.SlackAllowlistPath, ingress.SlackAllowlistFile{}, func(current ingress.SlackAllowlistFile, currentExists bool) (ingress.SlackAllowlistFile, bool, error) {
+			if !currentExists || current.Version != 0 {
+				return current, false, nil
+			}
+			current.Version = ingress.CurrentStoreVersion
+			return current, true, nil
+		})
 	}
 	for _, value := range state.Users {
 		value = strings.TrimSpace(value)
@@ -313,6 +477,9 @@ func (a *Adapter) loadAllowlist() (map[string]struct{}, map[string]struct{}, err
 }
 
 func (a *Adapter) isSeenEvent(eventID string) bool {
+	if strings.TrimSpace(eventID) == "" {
+		return false
+	}
 	state, _, err := ingress.ReadJSONFile(a.paths.SlackEventStatePath, ingress.SlackEventStateFile{})
 	if err != nil {
 		return false
@@ -326,21 +493,25 @@ func (a *Adapter) isSeenEvent(eventID string) bool {
 }
 
 func (a *Adapter) recordSeenEvent(eventID string) error {
-	if strings.TrimSpace(eventID) == "" {
+	eventID = strings.TrimSpace(eventID)
+	if eventID == "" {
 		return nil
 	}
-	state, _, err := ingress.ReadJSONFile(a.paths.SlackEventStatePath, ingress.SlackEventStateFile{})
-	if err != nil {
-		return err
-	}
-	if state.Version == 0 {
-		state.Version = ingress.CurrentStoreVersion
-	}
-	state.RecentEvents = append(state.RecentEvents, eventID)
-	if len(state.RecentEvents) > maxRecentEvents {
-		state.RecentEvents = append([]string(nil), state.RecentEvents[len(state.RecentEvents)-maxRecentEvents:]...)
-	}
-	return ingress.WriteJSONFileAtomic(a.paths.SlackEventStatePath, state)
+	return ingress.UpdateJSONFile(a.paths.SlackEventStatePath, ingress.SlackEventStateFile{}, func(state ingress.SlackEventStateFile, _ bool) (ingress.SlackEventStateFile, bool, error) {
+		if state.Version == 0 {
+			state.Version = ingress.CurrentStoreVersion
+		}
+		for _, existing := range state.RecentEvents {
+			if existing == eventID {
+				return state, false, nil
+			}
+		}
+		state.RecentEvents = append(state.RecentEvents, eventID)
+		if len(state.RecentEvents) > maxRecentEvents {
+			state.RecentEvents = append([]string(nil), state.RecentEvents[len(state.RecentEvents)-maxRecentEvents:]...)
+		}
+		return state, true, nil
+	})
 }
 
 func (a *Adapter) loadContexts() (ingress.SlackContextStateFile, error) {
@@ -361,41 +532,43 @@ func (a *Adapter) upsertContext(binding ingress.SlackContextBinding) error {
 	if strings.TrimSpace(binding.RouteKey) == "" {
 		return nil
 	}
-	state, err := a.loadContexts()
-	if err != nil {
-		return err
-	}
-	found := false
-	for index := range state.Bindings {
-		if state.Bindings[index].RouteKey == binding.RouteKey {
-			state.Bindings[index] = binding
-			found = true
-			break
+	return ingress.UpdateJSONFile(a.paths.SlackContextStatePath, ingress.SlackContextStateFile{}, func(state ingress.SlackContextStateFile, _ bool) (ingress.SlackContextStateFile, bool, error) {
+		if state.Version == 0 {
+			state.Version = ingress.CurrentStoreVersion
 		}
-	}
-	if !found {
-		state.Bindings = append(state.Bindings, binding)
-	}
-	sort.Slice(state.Bindings, func(i, j int) bool {
-		return state.Bindings[i].RouteKey < state.Bindings[j].RouteKey
+		found := false
+		for index := range state.Bindings {
+			if state.Bindings[index].RouteKey == binding.RouteKey {
+				state.Bindings[index] = binding
+				found = true
+				break
+			}
+		}
+		if !found {
+			state.Bindings = append(state.Bindings, binding)
+		}
+		sort.Slice(state.Bindings, func(i, j int) bool {
+			return state.Bindings[i].RouteKey < state.Bindings[j].RouteKey
+		})
+		return state, true, nil
 	})
-	return ingress.WriteJSONFileAtomic(a.paths.SlackContextStatePath, state)
 }
 
 func (a *Adapter) deleteContext(routeKey string) error {
-	state, err := a.loadContexts()
-	if err != nil {
-		return err
-	}
-	filtered := state.Bindings[:0]
-	for _, binding := range state.Bindings {
-		if binding.RouteKey == routeKey {
-			continue
+	return ingress.UpdateJSONFile(a.paths.SlackContextStatePath, ingress.SlackContextStateFile{}, func(state ingress.SlackContextStateFile, _ bool) (ingress.SlackContextStateFile, bool, error) {
+		if state.Version == 0 {
+			state.Version = ingress.CurrentStoreVersion
 		}
-		filtered = append(filtered, binding)
-	}
-	state.Bindings = filtered
-	return ingress.WriteJSONFileAtomic(a.paths.SlackContextStatePath, state)
+		filtered := state.Bindings[:0]
+		for _, binding := range state.Bindings {
+			if binding.RouteKey == routeKey {
+				continue
+			}
+			filtered = append(filtered, binding)
+		}
+		state.Bindings = filtered
+		return state, true, nil
+	})
 }
 
 func (a *Adapter) lookupContext(teamID string, channelID string, threadTS string) ingress.SlackContextBinding {
@@ -424,11 +597,13 @@ func (a *Adapter) lookupContext(teamID string, channelID string, threadTS string
 	return ingress.SlackContextBinding{}
 }
 
-func (a *Adapter) bindingFromAssistantEvent(teamID string, raw map[string]any) (AssistantThreadRef, string, ingress.SlackContextBinding) {
+func (a *Adapter) bindingFromAssistantEvent(teamID string, raw map[string]any) (string, AssistantThreadRef, string, ingress.SlackContextBinding) {
+	userID := ""
 	channelID := stringField(raw, "channel")
 	threadTS := stringField(raw, "thread_ts")
 	contextMap := map[string]any{}
 	if assistant, ok := raw["assistant_thread"].(map[string]any); ok {
+		userID = stringField(assistant, "user_id")
 		if channelID == "" {
 			channelID = stringField(assistant, "channel_id")
 		}
@@ -438,6 +613,12 @@ func (a *Adapter) bindingFromAssistantEvent(teamID string, raw map[string]any) (
 		if value, ok := assistant["context"].(map[string]any); ok {
 			contextMap = value
 		}
+	}
+	if userID == "" {
+		userID = stringField(raw, "user")
+	}
+	if channelID == "" {
+		return userID, AssistantThreadRef{}, "", ingress.SlackContextBinding{}
 	}
 	if contextMap == nil {
 		contextMap = map[string]any{}
@@ -460,7 +641,7 @@ func (a *Adapter) bindingFromAssistantEvent(teamID string, raw map[string]any) (
 		Metadata:  metadata,
 		UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano),
 	}
-	return AssistantThreadRef{ChannelID: channelID, ThreadTS: threadTS}, routeKey, binding
+	return userID, AssistantThreadRef{ChannelID: channelID, ThreadTS: threadTS}, routeKey, binding
 }
 
 func (a *Adapter) buildThreadContext(ctx context.Context, channelID string, threadTS string) (string, error) {
@@ -492,13 +673,59 @@ func (a *Adapter) buildThreadContext(ctx context.Context, channelID string, thre
 }
 
 func (a *Adapter) uploadArtifacts(ctx context.Context, root string, channelID string, threadTS string) error {
+	rootInfo, err := os.Lstat(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("slack artifact root %q: symlinks are not allowed", filepath.Base(root))
+	}
+	if !rootInfo.IsDir() {
+		return fmt.Errorf("slack artifact root %q is not a directory", filepath.Base(root))
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return err
+	}
+	absRoot, err := filepath.Abs(resolvedRoot)
+	if err != nil {
+		return err
+	}
+
 	items := []string{}
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
+		if path == root {
+			return nil
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("slack artifact %q: symlinks are not allowed", filepath.Base(path))
+		}
+		resolvedPath, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return err
+		}
+		absPath, err := filepath.Abs(resolvedPath)
+		if err != nil {
+			return err
+		}
+		if !isPathWithinRoot(absRoot, absPath) {
+			return fmt.Errorf("slack artifact %q escapes artifact root", filepath.Base(path))
+		}
 		if d.IsDir() {
 			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("slack artifact %q: non-regular file not allowed", filepath.Base(path))
 		}
 		items = append(items, path)
 		return nil
@@ -511,11 +738,11 @@ func (a *Adapter) uploadArtifacts(ctx context.Context, root string, channelID st
 	}
 	sort.Strings(items)
 	for _, path := range items {
-		bytes, err := os.ReadFile(path)
+		data, err := readSafeArtifact(absRoot, path)
 		if err != nil {
 			return err
 		}
-		if len(bytes) == 0 {
+		if len(data) == 0 {
 			continue
 		}
 		if err := a.client.UploadFile(ctx, UploadFileRequest{
@@ -523,12 +750,60 @@ func (a *Adapter) uploadArtifacts(ctx context.Context, root string, channelID st
 			ThreadTS:  threadTS,
 			Title:     filepath.Base(path),
 			Filename:  filepath.Base(path),
-			Bytes:     bytes,
+			Bytes:     data,
 		}); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func readSafeArtifact(absRoot string, path string) ([]byte, error) {
+	lstatInfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if lstatInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("slack artifact %q: symlinks are not allowed", filepath.Base(path))
+	}
+	if !lstatInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("slack artifact %q: non-regular file not allowed", filepath.Base(path))
+	}
+	resolvedPath, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, err
+	}
+	absPath, err := filepath.Abs(resolvedPath)
+	if err != nil {
+		return nil, err
+	}
+	if !isPathWithinRoot(absRoot, absPath) {
+		return nil, fmt.Errorf("slack artifact %q escapes artifact root", filepath.Base(path))
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	fdInfo, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(lstatInfo, fdInfo) || !fdInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("slack artifact %q changed during read", filepath.Base(path))
+	}
+	return httpx.ReadAllLimited(file, maxArtifactUploadBytes)
+}
+
+func isPathWithinRoot(root string, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
 }
 
 type finalRenderer struct {
@@ -543,7 +818,7 @@ func newFinalRenderer(client Client, channel string, threadTS string) *finalRend
 }
 
 func (r *finalRenderer) Emit(event engine.Event) error {
-	if event.Kind == engine.EventTextDelta && strings.TrimSpace(event.TextDelta) != "" {
+	if event.Kind == engine.EventTextDelta && event.TextDelta != "" {
 		r.buffer.WriteString(event.TextDelta)
 	}
 	return nil
@@ -663,10 +938,11 @@ func buildRouteKey(teamID string, channelID string, threadTS string, chatType in
 
 func summarizeTitle(text string) string {
 	text = strings.TrimSpace(text)
-	if len(text) <= 80 {
+	runes := []rune(text)
+	if len(runes) <= 80 {
 		return text
 	}
-	return strings.TrimSpace(text[:77]) + "..."
+	return strings.TrimSpace(string(runes[:77])) + "..."
 }
 
 func sanitizePathPart(value string) string {
@@ -674,9 +950,25 @@ func sanitizePathPart(value string) string {
 	if value == "" {
 		return "run"
 	}
-	value = strings.ReplaceAll(value, "/", "_")
-	value = strings.ReplaceAll(value, ":", "_")
-	return value
+	var b strings.Builder
+	b.Grow(len(value))
+	for _, r := range value {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	out := b.String()
+	for strings.Contains(out, "..") {
+		out = strings.ReplaceAll(out, "..", "_")
+	}
+	out = strings.Trim(out, ".")
+	if out == "" {
+		return "run"
+	}
+	return out
 }
 
 func stringField(raw map[string]any, key string) string {

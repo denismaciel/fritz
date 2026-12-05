@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/yuin/goldmark"
 	gast "github.com/yuin/goldmark/ast"
@@ -84,7 +85,7 @@ func renderInlineContent(node gast.Node, source []byte) string {
 	case *gast.String:
 		return escapeSlackText(string(typed.Value))
 	case *gast.CodeSpan:
-		return "`" + escapeSlackText(renderInlineChildren(typed, source)) + "`"
+		return "`" + renderInlineChildren(typed, source) + "`"
 	case *gast.Emphasis:
 		marker := "_"
 		if typed.Level >= 2 {
@@ -218,15 +219,15 @@ func renderTable(node *extast.Table, source []byte) string {
 	for child := node.FirstChild(); child != nil; child = child.NextSibling() {
 		switch typed := child.(type) {
 		case *extast.TableHeader:
-			for row := typed.FirstChild(); row != nil; row = row.NextSibling() {
-				rows = append(rows, renderTableRow(row, source))
-				if separator == "" {
-					columns := 0
-					for cell := row.FirstChild(); cell != nil; cell = cell.NextSibling() {
-						if _, ok := cell.(*extast.TableCell); ok {
-							columns++
-						}
+			rows = append(rows, renderTableRow(typed, source))
+			if separator == "" {
+				columns := 0
+				for cell := typed.FirstChild(); cell != nil; cell = cell.NextSibling() {
+					if _, ok := cell.(*extast.TableCell); ok {
+						columns++
 					}
+				}
+				if columns > 0 {
 					parts := make([]string, columns)
 					for idx := range parts {
 						parts[idx] = "---"
@@ -328,35 +329,37 @@ func splitToMaxLength(text string, maxLength int) []string {
 	if trimmed == "" {
 		return nil
 	}
-	if len(trimmed) <= maxLength {
+	if maxLength <= 0 || utf8.RuneCountInString(trimmed) <= maxLength {
 		return []string{trimmed}
 	}
 	lines := strings.Split(trimmed, "\n")
 	chunks := make([]string, 0)
 	current := ""
+	currentRunes := 0
 	for _, line := range lines {
-		candidate := line
+		lineRunes := utf8.RuneCountInString(line)
 		if current != "" {
-			candidate = current + "\n" + line
-		}
-		if len(candidate) <= maxLength {
-			current = candidate
-			continue
-		}
-		if current != "" {
+			if currentRunes+1+lineRunes <= maxLength {
+				current += "\n" + line
+				currentRunes += 1 + lineRunes
+				continue
+			}
 			chunks = append(chunks, current)
 			current = ""
+			currentRunes = 0
 		}
-		if len(line) <= maxLength {
+		if lineRunes <= maxLength {
 			current = line
+			currentRunes = lineRunes
 			continue
 		}
-		for offset := 0; offset < len(line); offset += maxLength {
+		runes := []rune(line)
+		for offset := 0; offset < len(runes); offset += maxLength {
 			end := offset + maxLength
-			if end > len(line) {
-				end = len(line)
+			if end > len(runes) {
+				end = len(runes)
 			}
-			chunks = append(chunks, line[offset:end])
+			chunks = append(chunks, string(runes[offset:end]))
 		}
 	}
 	if current != "" {
@@ -376,10 +379,11 @@ func toSectionBlock(text string) map[string]any {
 }
 
 func truncateFallbackText(text string) string {
-	if len(text) <= maxFallbackTextLength {
+	runes := []rune(text)
+	if len(runes) <= maxFallbackTextLength {
 		return text
 	}
-	return text[:maxFallbackTextLength] + "\n\n[truncated]"
+	return string(runes[:maxFallbackTextLength]) + "\n\n[truncated]"
 }
 
 func sectionsToMessages(sectionTexts []string) []renderedSlackMessage {
