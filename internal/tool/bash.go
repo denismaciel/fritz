@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,10 +15,16 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const (
 	DefaultBashOutputMaxBytes = 128 * 1024
+
+	// maxBashTimeoutSeconds caps float timeout conversion well below
+	// math.MaxInt64/time.Second (~9.22e9s) to prevent float64->int64 overflow.
+	maxBashTimeoutSeconds = 9_000_000_000
+	maxBashTimeout        = time.Duration(maxBashTimeoutSeconds) * time.Second
 )
 
 type bashTool struct {
@@ -132,10 +139,7 @@ func (t bashTool) Run(ctx context.Context, call Call) (Result, error) {
 		return errorResult(call, err), err
 	}
 
-	timeout := t.defaultTimeout
-	if timeoutSeconds := floatArg(call.Args["timeout"]); timeoutSeconds > 0 {
-		timeout = time.Duration(timeoutSeconds * float64(time.Second))
-	}
+	timeout := resolveBashTimeout(call.Args["timeout"], t.defaultTimeout)
 
 	if t.commandPrefix != "" {
 		command = t.commandPrefix + "\n" + command
@@ -177,6 +181,27 @@ func (t bashTool) Run(ctx context.Context, call Call) (Result, error) {
 			FullOutputPath: execResult.FullOutputPath,
 		},
 	}, nil
+}
+
+func resolveBashTimeout(raw any, defaultTimeout time.Duration) time.Duration {
+	if defaultTimeout < 0 {
+		defaultTimeout = 0
+	}
+	if raw == nil {
+		return defaultTimeout
+	}
+	timeoutSeconds := floatArg(raw)
+	if math.IsNaN(timeoutSeconds) || timeoutSeconds <= 0 {
+		return defaultTimeout
+	}
+	if math.IsInf(timeoutSeconds, 1) || timeoutSeconds >= maxBashTimeoutSeconds {
+		return maxBashTimeout
+	}
+	d := time.Duration(timeoutSeconds * float64(time.Second))
+	if d <= 0 {
+		return time.Nanosecond
+	}
+	return d
 }
 
 func (t bashTool) resolvedSpillDir() string {
@@ -224,13 +249,33 @@ func (o localBashOperations) Exec(ctx context.Context, command string, cwd strin
 	}
 
 	timeout := options.Timeout
+	if timeout < 0 {
+		return BashExecResult{}, fmt.Errorf("invalid negative timeout: %s", timeout)
+	}
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
+	if err := ctx.Err(); err != nil {
+		result := BashExecResult{ExitCode: -1}
+		if errors.Is(err, context.DeadlineExceeded) {
+			result.TimedOut = true
+			return result, fmt.Errorf("command timed out after %d seconds", int64(timeout/time.Second))
+		}
+		result.Cancelled = true
+		return result, err
+	}
 
-	cmd := exec.Command("sh", "-lc", command)
+	sink, err := newOutputSink(options.MaxBytes, options.SpillDir)
+	if err != nil {
+		return BashExecResult{}, err
+	}
+	defer sink.Close()
+
+	// Use non-login "sh -c" so the host shell never sources $HOME/.profile or
+	// /etc/profile before executing the command (or sandbox wrapper).
+	cmd := exec.Command("sh", "-c", command)
 	cmd.Dir = cwd
 	if options.Env != nil {
 		cmd.Env = envMapToList(options.Env)
@@ -249,12 +294,23 @@ func (o localBashOperations) Exec(ctx context.Context, command string, cwd strin
 		return BashExecResult{}, err
 	}
 
-	sink, err := newOutputSink(options.MaxBytes, options.SpillDir)
-	if err != nil {
-		return BashExecResult{}, err
-	}
-	defer sink.Close()
+	pid := cmd.Process.Pid
+	execCtx, cancelExec := context.WithCancel(ctx)
+	defer cancelExec()
 
+	watchDone := make(chan struct{})
+	var watchWG sync.WaitGroup
+	watchWG.Add(1)
+	go func() {
+		defer watchWG.Done()
+		select {
+		case <-execCtx.Done():
+			_ = killProcessGroupPID(pid)
+		case <-watchDone:
+		}
+	}()
+
+	var onOutputMu sync.Mutex
 	stream := func(r io.Reader) error {
 		reader := bufio.NewReader(r)
 		buf := make([]byte, 4096)
@@ -266,12 +322,15 @@ func (o localBashOperations) Exec(ctx context.Context, command string, cwd strin
 					return err
 				}
 				if options.OnOutput != nil {
-					if err := options.OnOutput(chunk); err != nil {
-						return err
+					onOutputMu.Lock()
+					cbErr := options.OnOutput(chunk)
+					onOutputMu.Unlock()
+					if cbErr != nil {
+						return cbErr
 					}
 				}
 			}
-			if errors.Is(readErr, io.EOF) || errors.Is(readErr, os.ErrClosed) {
+			if errors.Is(readErr, io.EOF) {
 				return nil
 			}
 			if readErr != nil {
@@ -280,36 +339,32 @@ func (o localBashOperations) Exec(ctx context.Context, command string, cwd strin
 		}
 	}
 
-	var wg sync.WaitGroup
+	var readWG sync.WaitGroup
 	errs := make(chan error, 2)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		errs <- stream(stdout)
-	}()
-	go func() {
-		defer wg.Done()
-		errs <- stream(stderr)
-	}()
-
-	waitErrCh := make(chan error, 1)
-	go func() {
-		waitErrCh <- cmd.Wait()
-	}()
-
-	var waitErr error
-	select {
-	case waitErr = <-waitErrCh:
-	case <-ctx.Done():
-		_ = killProcessGroup(cmd.Process)
-		waitErr = <-waitErrCh
+	readPipe := func(r io.Reader) {
+		defer readWG.Done()
+		if streamErr := stream(r); streamErr != nil {
+			errs <- streamErr
+			cancelExec()
+		}
 	}
+	readWG.Add(2)
+	go readPipe(stdout)
+	go readPipe(stderr)
 
-	wg.Wait()
+	// Per os/exec contract, wait until all reads from StdoutPipe/StderrPipe
+	// have completed BEFORE calling cmd.Wait so read FDs are never closed
+	// while buffered output is still being drained.
+	readWG.Wait()
+	waitErr := cmd.Wait()
+	close(watchDone)
+	watchWG.Wait()
+
 	close(errs)
+	var firstStreamErr error
 	for streamErr := range errs {
-		if streamErr != nil {
-			return BashExecResult{}, streamErr
+		if streamErr != nil && firstStreamErr == nil {
+			firstStreamErr = streamErr
 		}
 	}
 
@@ -323,12 +378,16 @@ func (o localBashOperations) Exec(ctx context.Context, command string, cwd strin
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		result.ExitCode = -1
 		result.TimedOut = true
-		return result, fmt.Errorf("command timed out after %d seconds", int(timeout/time.Second))
+		return result, fmt.Errorf("command timed out after %d seconds", int64(timeout/time.Second))
 	}
 	if errors.Is(ctx.Err(), context.Canceled) {
 		result.ExitCode = -1
 		result.Cancelled = true
 		return result, context.Canceled
+	}
+	if firstStreamErr != nil {
+		result.ExitCode = -1
+		return result, firstStreamErr
 	}
 	if waitErr != nil {
 		var exitErr *exec.ExitError
@@ -357,7 +416,14 @@ func killProcessGroup(process *os.Process) error {
 	if process == nil {
 		return nil
 	}
-	return syscall.Kill(-process.Pid, syscall.SIGKILL)
+	return killProcessGroupPID(process.Pid)
+}
+
+func killProcessGroupPID(pid int) error {
+	if pid <= 0 {
+		return nil
+	}
+	return syscall.Kill(-pid, syscall.SIGKILL)
 }
 
 type outputSink struct {
@@ -393,7 +459,9 @@ func (s *outputSink) Write(chunk string) error {
 			return err
 		}
 		if _, err := file.WriteString(s.buf.String()); err != nil {
+			name := file.Name()
 			_ = file.Close()
+			_ = os.Remove(name)
 			return err
 		}
 		s.file = file
@@ -405,13 +473,46 @@ func (s *outputSink) Write(chunk string) error {
 	}
 	if s.bytes < s.maxBytes {
 		remaining := s.maxBytes - s.bytes
-		if len(data) > remaining {
-			data = data[:remaining]
-		}
-		s.buf.Write(data)
+		prefix := truncateUTF8Bytes(data, remaining)
+		s.buf.Write(prefix)
 	}
-	s.bytes += len([]byte(chunk))
+	s.bytes += len(data)
 	return nil
+}
+
+func truncateUTF8Bytes(data []byte, limit int) []byte {
+	if limit <= 0 {
+		return nil
+	}
+	if len(data) <= limit {
+		return data
+	}
+	cut := limit
+	for cut > 0 && limit-cut < utf8.UTFMax && !utf8.RuneStart(data[cut]) {
+		cut--
+	}
+	if cut < limit && utf8.RuneStart(data[cut]) {
+		r, size := utf8.DecodeRune(data[cut:])
+		if r != utf8.RuneError && cut+size > limit {
+			return data[:cut]
+		}
+	}
+	return data[:limit]
+}
+
+func trimIncompleteTrailingUTF8(s string) string {
+	b := []byte(s)
+	n := len(b)
+	for i := 1; i <= utf8.UTFMax && i <= n; i++ {
+		start := n - i
+		if utf8.RuneStart(b[start]) {
+			if !utf8.FullRune(b[start:]) {
+				return string(b[:start])
+			}
+			break
+		}
+	}
+	return s
 }
 
 func (s *outputSink) Output() string {
@@ -419,6 +520,7 @@ func (s *outputSink) Output() string {
 	defer s.mu.Unlock()
 	output := s.buf.String()
 	if s.file != nil {
+		output = trimIncompleteTrailingUTF8(output)
 		output = strings.TrimRight(output, "\n") + "\n\n[output truncated. full output saved to " + s.file.Name() + "]"
 	}
 	return output

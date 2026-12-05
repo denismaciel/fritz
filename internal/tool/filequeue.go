@@ -5,8 +5,13 @@ import (
 	"sync"
 )
 
+type fileMutationLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 var (
-	fileMutationQueues   = map[string]chan struct{}{}
+	fileMutationQueues   = map[string]*fileMutationLock{}
 	fileMutationQueuesMu sync.Mutex
 )
 
@@ -14,18 +19,20 @@ func withFileMutationQueue(filePath string, fn func() error) error {
 	key := mutationQueueKey(filePath)
 
 	fileMutationQueuesMu.Lock()
-	queue, ok := fileMutationQueues[key]
+	entry, ok := fileMutationQueues[key]
 	if !ok {
-		queue = make(chan struct{}, 1)
-		fileMutationQueues[key] = queue
+		entry = &fileMutationLock{}
+		fileMutationQueues[key] = entry
 	}
+	entry.refs++
 	fileMutationQueuesMu.Unlock()
 
-	queue <- struct{}{}
+	entry.mu.Lock()
 	defer func() {
-		<-queue
+		entry.mu.Unlock()
 		fileMutationQueuesMu.Lock()
-		if len(queue) == 0 {
+		entry.refs--
+		if entry.refs == 0 && fileMutationQueues[key] == entry {
 			delete(fileMutationQueues, key)
 		}
 		fileMutationQueuesMu.Unlock()

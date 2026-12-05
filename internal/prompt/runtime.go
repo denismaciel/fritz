@@ -3,6 +3,7 @@ package prompt
 import (
 	"os"
 	"path/filepath"
+	"strings"
 
 	"fritz/internal/config"
 	"fritz/internal/skill"
@@ -36,6 +37,7 @@ func LoadRuntimeForProfile(cwd string, cfg config.Runtime, profile Profile) (Run
 		roots = append(roots, resources.SkillRoots...)
 	}
 	for _, path := range cfg.Prompt.SkillPaths {
+		path = strings.TrimSpace(path)
 		if path == "" {
 			continue
 		}

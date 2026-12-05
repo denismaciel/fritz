@@ -15,6 +15,8 @@ import (
 )
 
 func TestSystemPromptSnapshot(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", "")
 	cwd := filepath.Join(t.TempDir(), "repo")
 	if err := os.MkdirAll(filepath.Join(cwd, ".fritz", "memory"), 0o755); err != nil {
 		t.Fatalf("MkdirAll() error = %v", err)
@@ -81,6 +83,8 @@ Reply tersely and avoid spam.
 }
 
 func TestGatewaySystemPromptIncludesMemoryAndHeartbeat(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", "")
 	cwd := filepath.Join(t.TempDir(), "repo")
 	writeTestFile(t, filepath.Join(cwd, "AGENTS.md"), "Project rule: be terse.")
 	writeTestFile(t, filepath.Join(cwd, "MEMORY.md"), "User likes terse status updates.")

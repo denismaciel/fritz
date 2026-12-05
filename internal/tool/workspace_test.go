@@ -74,3 +74,76 @@ func TestWorkspaceToolsRejectEscapes(t *testing.T) {
 		t.Fatalf("expected read-only write error, got err=%v text=%q", err, result.Text())
 	}
 }
+
+func TestWorkspaceFileOperationsEdgeCases(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink test requires non-windows")
+	}
+
+	t.Run("read-only dot locks entire workspace", func(t *testing.T) {
+		root := t.TempDir()
+		ops := NewWorkspaceFileOperations(WorkspaceConfig{
+			Root:          root,
+			ReadOnlyPaths: []string{"."},
+		})
+		if err := ops.WriteFile("anything.txt", []byte("x"), 0o644); err == nil {
+			t.Fatal("expected write to fail when workspace root '.' is read-only")
+		}
+		if err := ops.MkdirAll("sub", 0o755); err == nil {
+			t.Fatal("expected MkdirAll to fail when workspace root '.' is read-only")
+		}
+		if f, err := ops.CreateTemp("", "tmp-*"); err == nil {
+			_ = f.Close()
+			t.Fatal("expected CreateTemp to fail when workspace root '.' is read-only")
+		}
+	})
+
+	t.Run("symlinked ReadOnlyPath protects canonical target", func(t *testing.T) {
+		root := t.TempDir()
+		realPolicy := filepath.Join(root, "real-policy.md")
+		if err := os.WriteFile(realPolicy, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realPolicy, filepath.Join(root, "policy-link.md")); err != nil {
+			t.Fatal(err)
+		}
+		ops := NewWorkspaceFileOperations(WorkspaceConfig{
+			Root:          root,
+			ReadOnlyPaths: []string{"./policy-link.md"},
+		})
+		if err := ops.WriteFile("real-policy.md", []byte("tampered"), 0o644); err == nil {
+			t.Fatal("expected write to canonical target of symlinked ReadOnlyPath to fail")
+		}
+	})
+
+	t.Run("symlink loop fails cleanly", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.Symlink("b", filepath.Join(root, "a")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("a", filepath.Join(root, "b")); err != nil {
+			t.Fatal(err)
+		}
+		ops := NewWorkspaceFileOperations(WorkspaceConfig{Root: root})
+		if _, err := ops.ReadFile("a"); err == nil {
+			t.Fatal("expected symlink loop error")
+		}
+	})
+
+	t.Run("ReadDir returns sorted entries", func(t *testing.T) {
+		root := t.TempDir()
+		for _, name := range []string{"c.txt", "a.txt", "b.txt"} {
+			if err := os.WriteFile(filepath.Join(root, name), []byte(name), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ops := NewWorkspaceFileOperations(WorkspaceConfig{Root: root})
+		entries, err := ops.ReadDir(".")
+		if err != nil {
+			t.Fatalf("ReadDir() error = %v", err)
+		}
+		if len(entries) != 3 || entries[0].Name() != "a.txt" || entries[1].Name() != "b.txt" || entries[2].Name() != "c.txt" {
+			t.Fatalf("unexpected sorted entries: %#v", entries)
+		}
+	})
+}

@@ -468,6 +468,51 @@ func TestEditToolCRLFParity(t *testing.T) {
 			t.Fatalf("file = %q", string(data))
 		}
 	})
+
+	t.Run("should preserve LF when inserting newlines into a single-line file without trailing newline", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "single.txt")
+		if err := os.WriteFile(path, []byte("hello"), 0o644); err != nil {
+			t.Fatalf("WriteFile() error = %v", err)
+		}
+		if err := runEdit(t, dir, map[string]any{
+			"path":  "single.txt",
+			"edits": []any{map[string]any{"oldText": "hello", "newText": "hello\nworld"}},
+		}); err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile() error = %v", err)
+		}
+		if string(data) != "hello\nworld" {
+			t.Fatalf("file = %q, want %q", string(data), "hello\nworld")
+		}
+	})
+}
+
+func TestDetectLineEnding(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{name: "empty file", content: "", want: "\n"},
+		{name: "single line without newline", content: "hello", want: "\n"},
+		{name: "lone CR without LF", content: "hello\rworld", want: "\n"},
+		{name: "LF file", content: "first\nsecond\n", want: "\n"},
+		{name: "CRLF file", content: "first\r\nsecond\r\n", want: "\r\n"},
+		{name: "mixed CRLF first", content: "first\r\nsecond\nthird", want: "\r\n"},
+		{name: "mixed LF first", content: "first\nsecond\r\nthird", want: "\n"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := DetectLineEnding(tc.content); got != tc.want {
+				t.Fatalf("DetectLineEnding(%q) = %q, want %q", tc.content, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestEditLegacyAndQueueParity(t *testing.T) {

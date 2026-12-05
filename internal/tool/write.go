@@ -61,18 +61,21 @@ func (t writeTool) Run(ctx context.Context, call Call) (Result, error) {
 		err := errors.New("missing required arg: content")
 		return errorResult(call, err), err
 	}
-	resolved, errResult, err := requirePathWithinRoot(t.root, call, rawPath)
+	resolved, errResult, err := resolveToolPathWithinRoot(t.root, call, rawPath)
 	if err != nil {
 		return errResult, err
 	}
 
 	var result Result
 	err = withFileMutationQueue(resolved, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		before := ""
 		data, readErr := t.ops.ReadFile(resolved)
 		if readErr == nil {
 			before = string(data)
-		} else if !os.IsNotExist(readErr) {
+		} else if !errors.Is(readErr, os.ErrNotExist) {
 			return readErr
 		}
 		if err := t.ops.MkdirAll(filepath.Dir(resolved), 0o755); err != nil {
@@ -97,4 +100,17 @@ func (t writeTool) Run(ctx context.Context, call Call) (Result, error) {
 		return errorResult(call, err), err
 	}
 	return result, nil
+}
+
+func resolveToolPathWithinRoot(root string, call Call, rawPath string) (string, Result, error) {
+	resolved, errResult, err := requirePathWithinRoot(root, call, rawPath)
+	if err == nil {
+		return resolved, Result{}, nil
+	}
+	if canonRoot, canonErr := filepath.EvalSymlinks(root); canonErr == nil && canonRoot != filepath.Clean(root) {
+		if canonResolved, _, retryErr := requirePathWithinRoot(canonRoot, call, rawPath); retryErr == nil {
+			return canonResolved, Result{}, nil
+		}
+	}
+	return "", errResult, err
 }

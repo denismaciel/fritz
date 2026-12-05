@@ -49,8 +49,11 @@ func PrepareEditArguments(input any) any {
 
 func DetectLineEnding(content string) string {
 	crlfIdx := strings.Index(content, "\r\n")
+	if crlfIdx == -1 {
+		return "\n"
+	}
 	lfIdx := strings.Index(content, "\n")
-	if lfIdx == -1 || (crlfIdx != -1 && crlfIdx < lfIdx) {
+	if crlfIdx < lfIdx {
 		return "\r\n"
 	}
 	return "\n"
