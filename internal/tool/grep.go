@@ -7,10 +7,84 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 )
+
+const (
+	defaultRipgrepMaxLineBytes = 10 * 1024 * 1024
+	maxRipgrepStderrBytes      = 64 * 1024
+)
+
+var ripgrepMaxLineBytes = defaultRipgrepMaxLineBytes
+
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if remaining := b.max - b.buf.Len(); remaining > 0 {
+		if len(p) <= remaining {
+			_, _ = b.buf.Write(p)
+		} else {
+			_, _ = b.buf.Write(p[:remaining])
+		}
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	return b.buf.String()
+}
+
+func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = defaultRipgrepMaxLineBytes
+	}
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if err == nil {
+			if len(buf) == 0 {
+				if len(frag) > maxBytes {
+					return nil, bufio.ErrTooLong
+				}
+				out := make([]byte, len(frag))
+				copy(out, frag)
+				return out, nil
+			}
+			if len(buf)+len(frag) > maxBytes {
+				return nil, bufio.ErrTooLong
+			}
+			buf = append(buf, frag...)
+			return buf, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if len(buf)+len(frag) > maxBytes {
+				return nil, bufio.ErrTooLong
+			}
+			buf = append(buf, frag...)
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			if len(buf)+len(frag) > maxBytes {
+				return nil, bufio.ErrTooLong
+			}
+			if len(frag) > 0 {
+				buf = append(buf, frag...)
+			}
+			if len(buf) > 0 {
+				return buf, nil
+			}
+			return nil, io.EOF
+		}
+		return nil, err
+	}
+}
 
 type grepRunOptions struct {
 	pattern      string
@@ -86,13 +160,16 @@ func (t grepTool) runRipgrep(ctx context.Context, call Call, resolved string) (R
 	}
 	args = append(args, "--", options.pattern, resolved)
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cmd := exec.CommandContext(ctx, rgPath, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return errorResult(call, err), err
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := &limitedBuffer{max: maxRipgrepStderrBytes}
+	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		err := fmt.Errorf("Failed to run ripgrep: %s", err.Error())
 		return errorResult(call, err), err
@@ -102,10 +179,17 @@ func (t grepTool) runRipgrep(ctx context.Context, call Call, resolved string) (R
 	matchCount := 0
 	matchLimitReached := false
 	killedDueToLimit := false
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+	reader := bufio.NewReaderSize(stdout, 64*1024)
+	var readErr error
+	for {
+		lineBytes, err := readBoundedLine(reader, ripgrepMaxLineBytes)
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				readErr = err
+			}
+			break
+		}
+		line := strings.TrimSpace(string(lineBytes))
 		if line == "" || matchCount >= options.limit {
 			continue
 		}
@@ -128,16 +212,30 @@ func (t grepTool) runRipgrep(ctx context.Context, call Call, resolved string) (R
 		if matchCount >= options.limit {
 			matchLimitReached = true
 			killedDueToLimit = true
-			_ = cmd.Process.Kill()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			break
 		}
 	}
-	if scanErr := scanner.Err(); scanErr != nil && !killedDueToLimit {
+	if readErr != nil && !killedDueToLimit {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_, _ = io.Copy(io.Discard, stdout)
 		_ = cmd.Wait()
-		return errorResult(call, scanErr), scanErr
+		if ctx.Err() != nil {
+			err := fmt.Errorf("Operation aborted: %w", ctx.Err())
+			return errorResult(call, err), err
+		}
+		return errorResult(call, readErr), readErr
+	}
+	if killedDueToLimit {
+		_, _ = io.Copy(io.Discard, stdout)
 	}
 	waitErr := cmd.Wait()
 	if ctx.Err() != nil {
-		err := errors.New("Operation aborted")
+		err := fmt.Errorf("Operation aborted: %w", ctx.Err())
 		return errorResult(call, err), err
 	}
 	if waitErr != nil && !killedDueToLimit {
@@ -158,9 +256,14 @@ func (t grepTool) runRipgrep(ctx context.Context, call Call, resolved string) (R
 	return t.formatGrepMatches(call, resolved, isDir, options, matches, matchLimitReached)
 }
 
-func (t grepTool) runGoGrep(call Call, resolved string) (Result, error) {
+func (t grepTool) runGoGrep(ctx context.Context, call Call, resolved string) (Result, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return errorResult(call, err), err
+		}
+	}
 	options := grepOptionsFromCall(call)
-	files, err := collectSearchFiles(t.ops, resolved)
+	files, err := collectSearchFiles(ctx, t.ops, resolved)
 	if err != nil {
 		return errorResult(call, err), err
 	}
@@ -177,8 +280,13 @@ func (t grepTool) runGoGrep(call Call, resolved string) (Result, error) {
 	matchCount := 0
 	matchLimitReached := false
 	for _, file := range files {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return errorResult(call, err), err
+			}
+		}
 		displayPath := formatSearchPath(file, resolved, isDir)
-		if options.glob != "" && !globMatch(options.glob, displayPath) {
+		if options.glob != "" && !matchesGrepGlob(options.glob, displayPath) {
 			continue
 		}
 		data, readErr := t.ops.ReadFile(file)
@@ -187,6 +295,11 @@ func (t grepTool) runGoGrep(call Call, resolved string) (Result, error) {
 		}
 		lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
 		for i, line := range lines {
+			if i&1023 == 0 && ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return errorResult(call, err), err
+				}
+			}
 			if !matcher(line) {
 				continue
 			}
@@ -210,6 +323,27 @@ func (t grepTool) runGoGrep(call Call, resolved string) (Result, error) {
 		return TextResult(call, "No matches found"), nil
 	}
 	return t.formatGrepMatches(call, resolved, isDir, options, matches, matchLimitReached)
+}
+
+func matchesGrepGlob(glob string, displayPath string) bool {
+	if glob == "" {
+		return true
+	}
+	negated := false
+	if strings.HasPrefix(glob, "!") {
+		negated = true
+		glob = strings.TrimPrefix(glob, "!")
+	}
+	normalized := filepath.ToSlash(glob)
+	slashPath := filepath.ToSlash(displayPath)
+	matched := globMatch(normalized, slashPath)
+	if !matched && !strings.Contains(normalized, "/") {
+		matched = globMatch(normalized, path.Base(slashPath))
+	}
+	if negated {
+		return !matched
+	}
+	return matched
 }
 
 func (t grepTool) formatGrepMatches(call Call, resolved string, isDir bool, options grepRunOptions, matches []rgMatch, matchLimitReached bool) (Result, error) {

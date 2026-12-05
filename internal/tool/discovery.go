@@ -113,6 +113,11 @@ func (t grepTool) Run(ctx context.Context, call Call) (Result, error) {
 		err := errors.New("missing required arg: pattern")
 		return errorResult(call, err), err
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return errorResult(call, err), err
+		}
+	}
 	searchPath := "."
 	if value, ok := call.Args["path"].(string); ok && value != "" {
 		searchPath = value
@@ -122,7 +127,7 @@ func (t grepTool) Run(ctx context.Context, call Call) (Result, error) {
 		return errResult, err
 	}
 	if t.backend == GrepBackendGo {
-		return t.runGoGrep(call, resolved)
+		return t.runGoGrep(ctx, call, resolved)
 	}
 	return t.runRipgrep(ctx, call, resolved)
 }
@@ -147,11 +152,16 @@ func (t findTool) Definition() Definition {
 	}
 }
 
-func (t findTool) Run(_ context.Context, call Call) (Result, error) {
+func (t findTool) Run(ctx context.Context, call Call) (Result, error) {
 	pattern, ok := call.Args["pattern"].(string)
 	if !ok || pattern == "" {
 		err := errors.New("missing required arg: pattern")
 		return errorResult(call, err), err
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return errorResult(call, err), err
+		}
 	}
 	searchPath := "."
 	if value, ok := call.Args["path"].(string); ok && value != "" {
@@ -166,15 +176,24 @@ func (t findTool) Run(_ context.Context, call Call) (Result, error) {
 		limit = 1000
 	}
 
+	normalizedPattern := filepath.ToSlash(pattern)
+	patternHasSlash := strings.Contains(normalizedPattern, "/")
+	ignoreMatcher := newGitignoreMatcher(t.ops, resolved)
+
 	var results []string
 	err = t.ops.WalkDir(resolved, func(path string, d os.DirEntry, walkErr error) error {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if walkErr != nil {
 			return nil
 		}
 		if path == resolved {
 			return nil
 		}
-		if shouldIgnore(t.ops, path, resolved, d.IsDir()) {
+		if ignoreMatcher.shouldIgnore(path, d.IsDir()) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -185,7 +204,7 @@ func (t findTool) Run(_ context.Context, call Call) (Result, error) {
 			return nil
 		}
 		rel = filepath.ToSlash(rel)
-		if globMatch(pattern, rel) || globMatch(pattern, filepath.Base(rel)) {
+		if globMatch(normalizedPattern, rel) || (!patternHasSlash && globMatch(normalizedPattern, filepath.Base(rel))) {
 			if d.IsDir() {
 				rel += "/"
 			}
@@ -243,7 +262,12 @@ func (t lsTool) Definition() Definition {
 	}
 }
 
-func (t lsTool) Run(_ context.Context, call Call) (Result, error) {
+func (t lsTool) Run(ctx context.Context, call Call) (Result, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return errorResult(call, err), err
+		}
+	}
 	searchPath := "."
 	if value, ok := call.Args["path"].(string); ok && value != "" {
 		searchPath = value
@@ -264,6 +288,11 @@ func (t lsTool) Run(_ context.Context, call Call) (Result, error) {
 	if limit <= 0 {
 		limit = 500
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return errorResult(call, err), err
+		}
+	}
 	entries, err := t.ops.ReadDir(resolved)
 	if err != nil {
 		return errorResult(call, err), err
@@ -273,6 +302,11 @@ func (t lsTool) Run(_ context.Context, call Call) (Result, error) {
 	})
 	lines := make([]string, 0, min(len(entries), limit))
 	for _, entry := range entries {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return errorResult(call, err), err
+			}
+		}
 		name := entry.Name()
 		if entry.IsDir() {
 			name += "/"

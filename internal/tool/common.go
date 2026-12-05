@@ -1,13 +1,13 @@
 package tool
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 )
 
@@ -93,7 +93,12 @@ func stringValue(value any) string {
 
 var errStopWalk = errors.New("stop walk")
 
-func collectSearchFiles(ops FileOperations, path string) ([]string, error) {
+func collectSearchFiles(ctx context.Context, ops FileOperations, path string) ([]string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	info, err := ops.Stat(path)
 	if err != nil {
 		return nil, err
@@ -101,18 +106,24 @@ func collectSearchFiles(ops FileOperations, path string) ([]string, error) {
 	if !info.IsDir() {
 		return []string{path}, nil
 	}
+	ignoreMatcher := newGitignoreMatcher(ops, path)
 	var files []string
 	err = ops.WalkDir(path, func(current string, d fs.DirEntry, walkErr error) error {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if walkErr != nil {
 			return nil
 		}
 		if d.IsDir() {
-			if current != path && shouldIgnore(ops, current, path, true) {
+			if current != path && ignoreMatcher.shouldIgnore(current, true) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if shouldIgnore(ops, current, path, false) {
+		if ignoreMatcher.shouldIgnore(current, false) {
 			return nil
 		}
 		files = append(files, current)
@@ -140,25 +151,7 @@ func buildPatternMatcher(pattern string, literal bool, ignoreCase bool) (func(st
 }
 
 func shouldIgnore(ops FileOperations, path string, root string, isDir bool) bool {
-	rel, err := filepath.Rel(root, path)
-	if err != nil {
-		return false
-	}
-	rel = filepath.ToSlash(rel)
-	parts := strings.Split(rel, "/")
-	for _, part := range parts {
-		if part == ".git" || part == "node_modules" {
-			return true
-		}
-	}
-	ignored := false
-	for _, rule := range loadGitignoreRules(ops, root, path) {
-		if !rule.matches(path, root, isDir) {
-			continue
-		}
-		ignored = !rule.Negated
-	}
-	return ignored
+	return newGitignoreMatcher(ops, root).shouldIgnore(path, isDir)
 }
 
 type gitignoreRule struct {
@@ -169,50 +162,125 @@ type gitignoreRule struct {
 	Anchored bool
 }
 
+type gitignoreMatcher struct {
+	ops        FileOperations
+	root       string
+	dirRules   map[string][]gitignoreRule
+	chainRules map[string][]gitignoreRule
+}
+
+func newGitignoreMatcher(ops FileOperations, root string) *gitignoreMatcher {
+	return &gitignoreMatcher{
+		ops:        ops,
+		root:       filepath.Clean(root),
+		dirRules:   map[string][]gitignoreRule{},
+		chainRules: map[string][]gitignoreRule{},
+	}
+}
+
+func (m *gitignoreMatcher) shouldIgnore(path string, isDir bool) bool {
+	path = filepath.Clean(path)
+	if path == m.root {
+		return false
+	}
+	rel, err := filepath.Rel(m.root, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	rel = filepath.ToSlash(rel)
+	parts := strings.Split(rel, "/")
+	for _, part := range parts {
+		if part == ".git" || part == "node_modules" {
+			return true
+		}
+	}
+	parentDir := filepath.Dir(path)
+	ignored := false
+	for _, rule := range m.rulesForDir(parentDir) {
+		if !rule.matches(path, m.root, isDir) {
+			continue
+		}
+		ignored = !rule.Negated
+	}
+	return ignored
+}
+
+func (m *gitignoreMatcher) rulesForDir(dir string) []gitignoreRule {
+	dir = filepath.Clean(dir)
+	if rules, ok := m.chainRules[dir]; ok {
+		return rules
+	}
+	var parentRules []gitignoreRule
+	if dir != m.root && dir != "." && dir != "/" {
+		parent := filepath.Dir(dir)
+		if parent != dir {
+			if rel, err := filepath.Rel(m.root, dir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				parentRules = m.rulesForDir(parent)
+			}
+		}
+	}
+	ownRules := m.loadDirRules(dir)
+	var combined []gitignoreRule
+	if len(ownRules) == 0 {
+		combined = parentRules
+	} else {
+		combined = make([]gitignoreRule, 0, len(parentRules)+len(ownRules))
+		combined = append(combined, parentRules...)
+		combined = append(combined, ownRules...)
+	}
+	m.chainRules[dir] = combined
+	return combined
+}
+
+func (m *gitignoreMatcher) loadDirRules(dir string) []gitignoreRule {
+	if rules, ok := m.dirRules[dir]; ok {
+		return rules
+	}
+	rules := parseGitignoreFile(m.ops, dir)
+	m.dirRules[dir] = rules
+	return rules
+}
+
 func loadGitignoreRules(ops FileOperations, root string, path string) []gitignoreRule {
 	root = filepath.Clean(root)
 	path = filepath.Clean(path)
-	dir := path
-	if info, err := ops.Stat(path); err == nil && !info.IsDir() {
-		dir = filepath.Dir(path)
+	dir := filepath.Dir(path)
+	if path == root {
+		dir = root
 	}
-	var dirs []string
-	for current := dir; ; current = filepath.Dir(current) {
-		dirs = append(dirs, current)
-		if current == root || current == "." || current == "/" || current == filepath.Dir(current) {
-			break
-		}
-	}
-	slices.Reverse(dirs)
+	return newGitignoreMatcher(ops, root).rulesForDir(dir)
+}
 
+func parseGitignoreFile(ops FileOperations, dir string) []gitignoreRule {
+	data, err := ops.ReadFile(filepath.Join(dir, ".gitignore"))
+	if err != nil {
+		return nil
+	}
 	var rules []gitignoreRule
-	for _, current := range dirs {
-		data, err := ops.ReadFile(filepath.Join(current, ".gitignore"))
-		if err != nil {
+	lines := strings.Split(string(data), "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		lines := strings.Split(string(data), "\n")
-		for _, line := range lines {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			rule := gitignoreRule{BaseDir: current}
-			if strings.HasPrefix(line, "!") {
-				rule.Negated = true
-				line = strings.TrimPrefix(line, "!")
-			}
-			if strings.HasSuffix(line, "/") {
-				rule.DirOnly = true
-				line = strings.TrimSuffix(line, "/")
-			}
-			if strings.HasPrefix(line, "/") {
-				rule.Anchored = true
-				line = strings.TrimPrefix(line, "/")
-			}
-			rule.Pattern = filepath.ToSlash(line)
-			rules = append(rules, rule)
+		rule := gitignoreRule{BaseDir: dir}
+		if strings.HasPrefix(line, "!") {
+			rule.Negated = true
+			line = strings.TrimPrefix(line, "!")
 		}
+		if strings.HasSuffix(line, "/") {
+			rule.DirOnly = true
+			line = strings.TrimSuffix(line, "/")
+		}
+		if strings.HasPrefix(line, "/") {
+			rule.Anchored = true
+			line = strings.TrimPrefix(line, "/")
+		}
+		if line == "" {
+			continue
+		}
+		rule.Pattern = filepath.ToSlash(line)
+		rules = append(rules, rule)
 	}
 	return rules
 }

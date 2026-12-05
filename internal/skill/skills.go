@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 type Skill struct {
@@ -32,7 +33,6 @@ type LoadResult struct {
 }
 
 func Load(options LoadOptions) LoadResult {
-	seenPaths := map[string]struct{}{}
 	byName := map[string]Skill{}
 	var diagnostics []Diagnostic
 
@@ -49,18 +49,20 @@ func Load(options LoadOptions) LoadResult {
 		if info.IsDir() {
 			skills, diags := loadFromDir(root, true)
 			diagnostics = append(diagnostics, diags...)
+			seenInRoot := map[string]string{}
 			for _, item := range skills {
-				if _, ok := seenPaths[item.FilePath]; ok {
-					continue
-				}
-				if _, exists := byName[item.Name]; exists {
+				canon := canonicalPath(item.FilePath)
+				if prevPath, exists := seenInRoot[item.Name]; exists {
+					if prevPath == canon {
+						continue
+					}
 					diagnostics = append(diagnostics, Diagnostic{
 						Path:    item.FilePath,
 						Message: fmt.Sprintf("skill name collision: %s", item.Name),
 					})
 					continue
 				}
-				seenPaths[item.FilePath] = struct{}{}
+				seenInRoot[item.Name] = canon
 				byName[item.Name] = item
 			}
 			continue
@@ -72,10 +74,6 @@ func Load(options LoadOptions) LoadResult {
 		item, diags := loadSkillFile(root)
 		diagnostics = append(diagnostics, diags...)
 		if item == nil {
-			continue
-		}
-		if _, ok := byName[item.Name]; ok {
-			diagnostics = append(diagnostics, Diagnostic{Path: item.FilePath, Message: fmt.Sprintf("skill name collision: %s", item.Name)})
 			continue
 		}
 		byName[item.Name] = *item
@@ -131,12 +129,12 @@ func ExpandCommand(text string, skills []Skill) (string, bool, error) {
 	if !strings.HasPrefix(text, "/skill:") {
 		return text, false, nil
 	}
-	space := strings.Index(text, " ")
-	name := text[len("/skill:"):]
+	rest := text[len("/skill:"):]
+	name := rest
 	args := ""
-	if space >= 0 {
-		name = text[len("/skill:"):space]
-		args = strings.TrimSpace(text[space+1:])
+	if sep := strings.IndexFunc(rest, unicode.IsSpace); sep >= 0 {
+		name = rest[:sep]
+		args = strings.TrimSpace(rest[sep:])
 	}
 	var selected *Skill
 	for _, item := range skills {
@@ -167,33 +165,60 @@ func ExpandCommand(text string, skills []Skill) (string, bool, error) {
 }
 
 func loadFromDir(root string, includeRootFiles bool) ([]Skill, []Diagnostic) {
+	rootCanon := canonicalPath(root)
+	visited := map[string]struct{}{rootCanon: {}}
+	ancestors := map[string]struct{}{rootCanon: {}}
+	return loadFromDirWalk(root, includeRootFiles, visited, ancestors)
+}
+
+func loadFromDirWalk(dir string, includeRootFiles bool, visited map[string]struct{}, ancestors map[string]struct{}) ([]Skill, []Diagnostic) {
 	var skills []Skill
 	var diagnostics []Diagnostic
 
-	entries, err := os.ReadDir(root)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, []Diagnostic{{Path: root, Message: err.Error()}}
+		return nil, []Diagnostic{{Path: dir, Message: err.Error()}}
 	}
 	for _, entry := range entries {
 		if entry.Name() == "node_modules" || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
-		full := filepath.Join(root, entry.Name())
-		if entry.IsDir() {
-			if _, err := os.Stat(filepath.Join(full, "SKILL.md")); err == nil {
-				item, diags := loadSkillFile(filepath.Join(full, "SKILL.md"))
+		full := filepath.Join(dir, entry.Name())
+		info, err := os.Stat(full)
+		if err != nil {
+			diagnostics = append(diagnostics, Diagnostic{Path: full, Message: err.Error()})
+			continue
+		}
+		if info.IsDir() {
+			skillPath := filepath.Join(full, "SKILL.md")
+			if skillInfo, err := os.Stat(skillPath); err == nil && !skillInfo.IsDir() {
+				item, diags := loadSkillFile(skillPath)
 				diagnostics = append(diagnostics, diags...)
 				if item != nil {
 					skills = append(skills, *item)
 				}
 				continue
 			}
-			sub, diags := loadFromDir(full, false)
+			canon := canonicalPath(full)
+			if _, inAncestors := ancestors[canon]; inAncestors {
+				diagnostics = append(diagnostics, Diagnostic{
+					Path:    full,
+					Message: "symlink cycle detected",
+				})
+				continue
+			}
+			if _, seen := visited[canon]; seen {
+				continue
+			}
+			visited[canon] = struct{}{}
+			ancestors[canon] = struct{}{}
+			sub, diags := loadFromDirWalk(full, false, visited, ancestors)
+			delete(ancestors, canon)
 			diagnostics = append(diagnostics, diags...)
 			skills = append(skills, sub...)
 			continue
 		}
-		if includeRootFiles && strings.HasSuffix(strings.ToLower(entry.Name()), ".md") {
+		if includeRootFiles && info.Mode().IsRegular() && strings.HasSuffix(strings.ToLower(entry.Name()), ".md") {
 			item, diags := loadSkillFile(full)
 			diagnostics = append(diagnostics, diags...)
 			if item != nil {
@@ -202,6 +227,16 @@ func loadFromDir(root string, includeRootFiles bool) ([]Skill, []Diagnostic) {
 		}
 	}
 	return skills, diagnostics
+}
+
+func canonicalPath(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(path)
 }
 
 func loadSkillFile(path string) (*Skill, []Diagnostic) {
@@ -220,10 +255,15 @@ func loadSkillFile(path string) (*Skill, []Diagnostic) {
 	parent := filepath.Base(baseDir)
 	name := strings.TrimSpace(meta["name"])
 	if name == "" {
-		name = parent
+		if strings.EqualFold(filepath.Base(path), "SKILL.md") {
+			name = parent
+		} else {
+			name = strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+		}
 	}
 	if !validSkillName(name) {
 		diagnostics = append(diagnostics, Diagnostic{Path: path, Message: fmt.Sprintf("invalid skill name: %s", name)})
+		return nil, diagnostics
 	}
 	_ = body
 	return &Skill{

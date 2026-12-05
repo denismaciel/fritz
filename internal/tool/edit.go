@@ -64,7 +64,7 @@ func (t editTool) Run(ctx context.Context, call Call) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return errorResult(call, err), err
 	}
-	resolved, errResult, err := requirePathWithinRoot(t.root, call, rawPath)
+	resolved, errResult, err := resolveToolPathWithinRoot(t.root, call, rawPath)
 	if err != nil {
 		return errResult, err
 	}

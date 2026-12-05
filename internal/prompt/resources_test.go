@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"fritz/internal/config"
 	"fritz/internal/skill"
 	"fritz/internal/tool"
 )
@@ -241,6 +242,95 @@ func TestToolPromptsFromDefinitions(t *testing.T) {
 	got := ToolPromptsFromDefinitions(defs)
 	if len(got) != 2 {
 		t.Fatalf("ToolPromptsFromDefinitions() = %#v", got)
+	}
+}
+
+func TestLoadRuntimeForProfileSkillPrecedenceAndSymlinks(t *testing.T) {
+	home := t.TempDir()
+	workspace := t.TempDir()
+	parent := filepath.Join(workspace, "parent")
+	cwd := filepath.Join(parent, "project")
+	explicitDir := filepath.Join(t.TempDir(), "explicit-skills")
+	symlinkStore := filepath.Join(t.TempDir(), "nix-store-skill")
+
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+
+	writeSkill := func(root, name, desc string) {
+		t.Helper()
+		dir := filepath.Join(root, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll() error = %v", err)
+		}
+		content := "---\nname: " + name + "\ndescription: " + desc + "\n---\n\n" + desc
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(content), 0o644); err != nil {
+			t.Fatalf("WriteFile() error = %v", err)
+		}
+	}
+
+	globalSkills := filepath.Join(home, ".config", "fritz", "skills")
+	ancestorSkills := filepath.Join(parent, ".agents", "skills")
+	projectAgentsSkills := filepath.Join(cwd, ".agents", "skills")
+	projectFritzSkills := filepath.Join(cwd, ".fritz", "skills")
+
+	writeSkill(globalSkills, "shared", "from-global")
+	writeSkill(ancestorSkills, "shared", "from-ancestor")
+	writeSkill(projectAgentsSkills, "shared", "from-project-agents")
+	writeSkill(projectFritzSkills, "shared", "from-project-fritz")
+	writeSkill(explicitDir, "shared", "from-explicit")
+
+	// Symlinked skill directory in global skills root.
+	if err := os.MkdirAll(symlinkStore, 0o755); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(symlinkStore, "SKILL.md"), []byte("---\ndescription: from-symlink\n---\n\nSymlink body."), 0o644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	if err := os.Symlink(symlinkStore, filepath.Join(globalSkills, "symlinked-skill")); err != nil {
+		t.Fatalf("Symlink() error = %v", err)
+	}
+
+	// Invalid skill name in project root must not be registered.
+	badDir := filepath.Join(projectFritzSkills, "Invalid_Name")
+	if err := os.MkdirAll(badDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, "SKILL.md"), []byte("---\ndescription: Bad name skill\n---\n\nBody."), 0o644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+
+	cfg := config.Resolve(config.Sources{Defaults: config.DefaultSource()})
+	rt, err := LoadRuntimeForProfile(cwd, cfg, ProfileCoding)
+	if err != nil {
+		t.Fatalf("LoadRuntimeForProfile() error = %v", err)
+	}
+	byName := map[string]skill.Skill{}
+	for _, s := range rt.Skills {
+		byName[s.Name] = s
+	}
+	if byName["shared"].Description != "from-project-fritz" {
+		t.Fatalf("shared = %#v, want from-project-fritz", byName["shared"])
+	}
+	if byName["symlinked-skill"].Description != "from-symlink" {
+		t.Fatalf("symlinked-skill = %#v, want from-symlink", byName["symlinked-skill"])
+	}
+	if _, exists := byName["Invalid_Name"]; exists {
+		t.Fatalf("invalid skill name was registered: %#v", byName["Invalid_Name"])
+	}
+
+	// Explicit --skill path overrides project .fritz/skills.
+	cfgWithExplicit := cfg
+	cfgWithExplicit.Prompt.SkillPaths = []string{explicitDir}
+	rt2, err := LoadRuntimeForProfile(cwd, cfgWithExplicit, ProfileCoding)
+	if err != nil {
+		t.Fatalf("LoadRuntimeForProfile(explicit) error = %v", err)
+	}
+	byName2 := map[string]skill.Skill{}
+	for _, s := range rt2.Skills {
+		byName2[s.Name] = s
+	}
+	if byName2["shared"].Description != "from-explicit" {
+		t.Fatalf("shared with explicit = %#v, want from-explicit", byName2["shared"])
 	}
 }
 
