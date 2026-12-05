@@ -3,6 +3,9 @@ package engine
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -75,6 +78,51 @@ func TestLocalServiceCancelStopsRun(t *testing.T) {
 	_, result := collectRun(t, run)
 	if !errors.Is(result.Err, context.Canceled) {
 		t.Fatalf("result.Err = %v", result.Err)
+	}
+}
+
+func TestLocalServiceExpandFilesOptIn(t *testing.T) {
+	dir := t.TempDir()
+	const sentinel = "ENGINE_EXPAND_SENTINEL"
+	if err := os.WriteFile(filepath.Join(dir, "doc.txt"), []byte(sentinel), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+
+	var lastPrompt string
+	service := NewLocalService(dir, testConfig(dir), func(_ config.Runtime) model.Client {
+		return &testGateway{
+			streamFunc: func(_ context.Context, req model.Request, _ func(model.StreamEvent) error) (model.Response, error) {
+				lastPrompt = req.Messages[len(req.Messages)-1].Text()
+				return model.Response{Message: model.TextMessage(model.ModelRole, "ok"), Text: "ok"}, nil
+			},
+		}
+	}, NewRegistryFactory(nil))
+
+	session, err := service.Start(context.Background(), SessionOptions{})
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	run1, err := session.Submit(context.Background(), RunRequest{Prompt: "read @doc.txt"})
+	if err != nil {
+		t.Fatalf("Submit(default) error = %v", err)
+	}
+	if _, res := collectRun(t, run1); res.Err != nil {
+		t.Fatalf("run1 err = %v", res.Err)
+	}
+	if strings.Contains(lastPrompt, sentinel) {
+		t.Fatalf("default Submit unexpectedly expanded @doc.txt: %q", lastPrompt)
+	}
+
+	run2, err := session.Submit(context.Background(), RunRequest{Prompt: "read @doc.txt", ExpandFiles: true})
+	if err != nil {
+		t.Fatalf("Submit(ExpandFiles) error = %v", err)
+	}
+	if _, res := collectRun(t, run2); res.Err != nil {
+		t.Fatalf("run2 err = %v", res.Err)
+	}
+	if !strings.Contains(lastPrompt, sentinel) {
+		t.Fatalf("opted-in Submit did not expand @doc.txt: %q", lastPrompt)
 	}
 }
 

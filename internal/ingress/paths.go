@@ -40,9 +40,9 @@ type StatePaths struct {
 }
 
 func ResolveStatePaths(cwd string, cfg config.Runtime) StatePaths {
-	sessionDir := cfg.Session.Dir
+	sessionDir := strings.TrimSpace(cfg.Session.Dir)
 	root := config.DefaultWorkspaceGatewayRoot(cwd)
-	if strings.TrimSpace(sessionDir) != "" {
+	if sessionDir != "" {
 		if !filepath.IsAbs(sessionDir) {
 			sessionDir = filepath.Join(cwd, sessionDir)
 		}
@@ -83,4 +83,19 @@ func ResolveStatePaths(cwd string, cfg config.Runtime) StatePaths {
 
 		legacyStatePath: filepath.Join(root, "state.json"),
 	}
+}
+
+func ResolveReminderPath(cwd string, cfg config.Runtime) string {
+	return ResolveStatePaths(cwd, cfg).ReminderPath
+}
+
+func (p StatePaths) HeartbeatStatePathForChannel(channel string) string {
+	ch := strings.ToLower(strings.TrimSpace(channel))
+	if ch == "" {
+		return p.HeartbeatStatePath
+	}
+	ch = strings.ReplaceAll(ch, "/", "_")
+	ch = strings.ReplaceAll(ch, "\\", "_")
+	ch = strings.ReplaceAll(ch, ":", "_")
+	return filepath.Join(p.HeartbeatDir, "state-"+ch+".json")
 }

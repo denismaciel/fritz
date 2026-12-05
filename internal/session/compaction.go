@@ -12,6 +12,7 @@ import (
 	"fritz/internal/config"
 	"fritz/internal/model"
 	"fritz/internal/prompt"
+	"fritz/internal/redact"
 	"fritz/internal/tool"
 )
 
@@ -104,8 +105,9 @@ func compactWithOptions(ctx context.Context, manager *Manager, gateway model.Cli
 	if err != nil {
 		return CompactionPreparation{}, "", err
 	}
+	summary = redact.String(summary)
 	rawMessages := buildRawReplacementMessages(active, detail.cutMsgIdx, summary)
-	replacementMessages := fitCompactedMessages(rawMessages, opts.targetTokens)
+	replacementMessages := scrubMessages(fitCompactedMessages(rawMessages, opts.targetTokens))
 	if _, err := manager.AppendCompaction(summary, detail.prep.FirstKeptEntryID, detail.prep.MessagesBefore, replacementMessages); err != nil {
 		return CompactionPreparation{}, "", err
 	}
@@ -184,11 +186,35 @@ func MaybeCompactRequest(
 }
 
 func ShouldRetryAfterContextOverflow(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	text := strings.ToLower(err.Error())
-	return strings.Contains(text, "context") && strings.Contains(text, "overflow")
+	if strings.Contains(text, "context_length_exceeded") ||
+		strings.Contains(text, "maximum context length") ||
+		strings.Contains(text, "exceeds the context window") ||
+		strings.Contains(text, "exceed the context window") ||
+		strings.Contains(text, "exceeds the maximum number of tokens") ||
+		strings.Contains(text, "exceed the maximum number of tokens") ||
+		strings.Contains(text, "maximum number of tokens allowed") ||
+		strings.Contains(text, "too many tokens") ||
+		strings.Contains(text, "prompt is too long") ||
+		strings.Contains(text, "input is too long") {
+		return true
+	}
+	if strings.Contains(text, "context") &&
+		(strings.Contains(text, "overflow") ||
+			strings.Contains(text, "window exceeded") ||
+			strings.Contains(text, "length exceeded")) {
+		return true
+	}
+	if strings.Contains(text, "input token") &&
+		(strings.Contains(text, "exceed") ||
+			strings.Contains(text, "maximum") ||
+			strings.Contains(text, "limit")) {
+		return true
+	}
+	return false
 }
 
 func RetryAfterOverflow(
@@ -285,8 +311,9 @@ func compactInFlightIfNeeded(
 	if err != nil {
 		return false, err
 	}
+	summary = redact.String(summary)
 	rawMessages := buildRawReplacementMessages(active, cutMsgIdx, summary)
-	replacementMessages := fitCompactedMessages(rawMessages, targetTokens)
+	replacementMessages := scrubMessages(fitCompactedMessages(rawMessages, targetTokens))
 	if !force && model.EstimateMessagesTokens(replacementMessages) >= beforeTokens {
 		return false, nil
 	}
@@ -316,7 +343,7 @@ func buildInFlightSummaryNotes(inFlight []activeMessage) string {
 	var b strings.Builder
 	b.WriteString("In-flight turn activity to summarize before trimming oversized payloads:\n")
 	for _, am := range inFlight {
-		if text := strings.TrimSpace(am.msg.Text()); text != "" {
+		if text := strings.TrimSpace(redact.String(am.msg.Text())); text != "" {
 			b.WriteString(string(am.msg.Role))
 			b.WriteString(": ")
 			b.WriteString(truncateUTF8Bytes(text, 2000))
@@ -324,7 +351,7 @@ func buildInFlightSummaryNotes(inFlight []activeMessage) string {
 		}
 		for _, part := range am.msg.Parts {
 			if part.ToolCall != nil {
-				args, _ := json.Marshal(part.ToolCall.Args)
+				args, _ := json.Marshal(redact.ToolArgs(part.ToolCall.Name, part.ToolCall.Args))
 				b.WriteString("tool_call ")
 				b.WriteString(part.ToolCall.Name)
 				b.WriteString("(")
@@ -335,7 +362,7 @@ func buildInFlightSummaryNotes(inFlight []activeMessage) string {
 				b.WriteString("tool_result ")
 				b.WriteString(part.ToolResult.Name)
 				b.WriteString(": ")
-				b.WriteString(truncateUTF8Bytes(strings.TrimSpace(part.ToolResult.Text()), 2000))
+				b.WriteString(truncateUTF8Bytes(strings.TrimSpace(redact.String(part.ToolResult.Text())), 2000))
 				b.WriteByte('\n')
 			}
 		}
@@ -402,7 +429,7 @@ func summarizeTurns(ctx context.Context, gateway model.Client, modelID string, t
 		}
 		instructions.WriteString(custom)
 	}
-	promptText := prompt.BuildCompactionPrompt(turns, instructions.String())
+	promptText := redact.String(prompt.BuildCompactionPrompt(turns, instructions.String()))
 	response, err := gateway.Generate(ctx, model.Request{
 		SystemPrompt: compactionSystemPrompt,
 		ModelID:      modelID,
@@ -411,10 +438,11 @@ func summarizeTurns(ctx context.Context, gateway model.Client, modelID string, t
 	if err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(response.Text) == "" {
+	summary := redact.String(strings.TrimSpace(response.Text))
+	if summary == "" {
 		return "", fmt.Errorf("empty summary")
 	}
-	return strings.TrimSpace(response.Text), nil
+	return summary, nil
 }
 
 func collectAbandonedLines(manager *Manager, oldLeafID string, targetID string) []Line {
@@ -725,4 +753,76 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 		cut--
 	}
 	return s[:cut]
+}
+
+func scrubMessages(messages []model.Message) []model.Message {
+	if len(messages) == 0 {
+		return messages
+	}
+	out := make([]model.Message, len(messages))
+	for i, msg := range messages {
+		out[i] = scrubMessage(msg)
+	}
+	return out
+}
+
+func scrubMessage(msg model.Message) model.Message {
+	if len(msg.Parts) == 0 {
+		return msg
+	}
+	parts := make([]model.Part, len(msg.Parts))
+	for i, part := range msg.Parts {
+		part.Text = redact.String(part.Text)
+		if part.ToolCall != nil {
+			tc := *part.ToolCall
+			tc.Args = redact.ToolArgs(tc.Name, tc.Args)
+			part.ToolCall = &tc
+		}
+		if part.ToolResult != nil {
+			tr := *part.ToolResult
+			if len(tr.Parts) > 0 {
+				tp := make([]tool.ContentPart, len(tr.Parts))
+				for j, cp := range tr.Parts {
+					if cp.Text != "" {
+						cp.Text = redact.String(cp.Text)
+					}
+					tp[j] = cp
+				}
+				tr.Parts = tp
+			}
+			if tr.Details != nil {
+				tr.Details = scrubToolDetails(tr.Details)
+			}
+			part.ToolResult = &tr
+		}
+		parts[i] = part
+	}
+	return model.Message{Role: msg.Role, Parts: parts}
+}
+
+func scrubToolDetails(details any) any {
+	switch d := details.(type) {
+	case tool.EditResultDetails:
+		d.Diff = redact.String(d.Diff)
+		return d
+	case *tool.EditResultDetails:
+		if d == nil {
+			return nil
+		}
+		cp := *d
+		cp.Diff = redact.String(cp.Diff)
+		return &cp
+	case tool.WriteResultDetails:
+		d.Diff = redact.String(d.Diff)
+		return d
+	case *tool.WriteResultDetails:
+		if d == nil {
+			return nil
+		}
+		cp := *d
+		cp.Diff = redact.String(cp.Diff)
+		return &cp
+	default:
+		return redact.Default().ScrubValue(details)
+	}
 }

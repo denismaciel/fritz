@@ -22,6 +22,10 @@ func NewJSONStoreForPaths(paths ingress.StatePaths) *JSONStore {
 	return &JSONStore{path: paths.HeartbeatStatePath}
 }
 
+func NewJSONStoreForChannel(paths ingress.StatePaths, channel string) *JSONStore {
+	return &JSONStore{path: paths.HeartbeatStatePathForChannel(channel)}
+}
+
 func (s *JSONStore) Load() (State, error) {
 	state, _, err := ingress.ReadJSONFile(s.path, State{})
 	if err != nil {

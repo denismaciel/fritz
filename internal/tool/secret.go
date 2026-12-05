@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"fritz/internal/redact"
 	"fritz/internal/secretstore"
 )
 
@@ -22,15 +23,37 @@ type secretDeleteTool struct {
 }
 
 func NewSecretSetTool(cwd string) Tool {
-	return secretSetTool{store: secretstore.New(cwd)}
+	store := secretstore.New(cwd)
+	registerStoredSecrets(store)
+	return secretSetTool{store: store}
 }
 
 func NewSecretListTool(cwd string) Tool {
-	return secretListTool{store: secretstore.New(cwd)}
+	store := secretstore.New(cwd)
+	registerStoredSecrets(store)
+	return secretListTool{store: store}
 }
 
 func NewSecretDeleteTool(cwd string) Tool {
-	return secretDeleteTool{store: secretstore.New(cwd)}
+	store := secretstore.New(cwd)
+	registerStoredSecrets(store)
+	return secretDeleteTool{store: store}
+}
+
+func registerStoredSecrets(store *secretstore.Store) {
+	if store == nil {
+		return
+	}
+	items, err := store.List()
+	if err != nil {
+		return
+	}
+	for _, item := range items {
+		entry, ok, err := store.Get(item.Name)
+		if err == nil && ok && entry.Value != "" {
+			redact.Register(entry.Value)
+		}
+	}
 }
 
 func (t secretSetTool) Definition() Definition {
@@ -66,8 +89,10 @@ func (t secretSetTool) Run(ctx context.Context, call Call) (Result, error) {
 		err := errors.New("missing required arg: value")
 		return errorResult(call, err), err
 	}
+	redact.Register(value)
 	if err := t.store.Set(name, value); err != nil {
-		return errorResult(call, err), err
+		scrubbedErr := errors.New(redact.String(err.Error()))
+		return errorResult(call, scrubbedErr), scrubbedErr
 	}
 	return TextResult(call, fmt.Sprintf("Stored secret %q.", name)), nil
 }
@@ -93,8 +118,10 @@ func (t secretListTool) Run(ctx context.Context, call Call) (Result, error) {
 	}
 	items, err := t.store.List()
 	if err != nil {
-		return errorResult(call, err), err
+		scrubbedErr := errors.New(redact.String(err.Error()))
+		return errorResult(call, scrubbedErr), scrubbedErr
 	}
+	registerStoredSecrets(t.store)
 	if len(items) == 0 {
 		return TextResult(call, "No stored secrets."), nil
 	}
@@ -138,7 +165,8 @@ func (t secretDeleteTool) Run(ctx context.Context, call Call) (Result, error) {
 	}
 	deleted, err := t.store.Delete(name)
 	if err != nil {
-		return errorResult(call, err), err
+		scrubbedErr := errors.New(redact.String(err.Error()))
+		return errorResult(call, scrubbedErr), scrubbedErr
 	}
 	if !deleted {
 		return TextResult(call, fmt.Sprintf("Secret %q not found.", name)), nil

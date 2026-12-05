@@ -125,7 +125,7 @@ func SubmitPrompt(state State, prompt string) Result {
 func SubmitPromptWithImages(state State, prompt string, images []tool.ContentPart) Result {
 	next := state
 	next.PendingPrompt = prompt
-	next.Messages = append(next.Messages, model.MessageWithImages(model.UserRole, prompt, images))
+	next.Messages = append(append([]model.Message(nil), state.Messages...), model.MessageWithImages(model.UserRole, prompt, images))
 	return Result{
 		State: next,
 		Effects: []Effect{
@@ -164,10 +164,10 @@ func HandleInput(state State, line string) Result {
 func ApplyModelResponse(state State, response model.Response) State {
 	next := state
 	if len(response.Message.Parts) > 0 {
-		next.Messages = append(next.Messages, response.Message)
+		next.Messages = append(append([]model.Message(nil), state.Messages...), response.Message)
 	}
 	if len(response.ToolCalls) == 0 && next.PendingPrompt != "" {
-		next.Transcript = append(next.Transcript, Turn{
+		next.Transcript = append(append(Transcript(nil), state.Transcript...), Turn{
 			User:      next.PendingPrompt,
 			Assistant: response.Text,
 		})
@@ -195,7 +195,7 @@ func HandleModelResponse(state State, response model.Response) Result {
 
 func HandleToolResult(state State, result tool.Result) Result {
 	next := state
-	next.Messages = append(next.Messages, model.Message{
+	next.Messages = append(append([]model.Message(nil), state.Messages...), model.Message{
 		Role: model.UserRole,
 		Parts: []model.Part{
 			{

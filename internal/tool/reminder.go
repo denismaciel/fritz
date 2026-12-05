@@ -3,9 +3,11 @@ package tool
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"fritz/internal/config"
 	"fritz/internal/reminder"
 )
 
@@ -22,23 +24,69 @@ type reminderDeleteTool struct {
 	store *reminder.Store
 }
 
+// ResolveReminderPath resolves the workspace reminder store path matching
+// ingress.ResolveStatePaths(cwd, cfg).ReminderPath, respecting custom session.dir.
+func ResolveReminderPath(cwd string, sessionDir string) string {
+	trimmed := strings.TrimSpace(sessionDir)
+	root := config.DefaultWorkspaceGatewayRoot(cwd)
+	if trimmed != "" {
+		if !filepath.IsAbs(trimmed) {
+			trimmed = filepath.Join(cwd, trimmed)
+		}
+		root = filepath.Join(filepath.Dir(filepath.Clean(trimmed)), "gateway")
+	}
+	return filepath.Join(root, "reminders", "reminders.json")
+}
+
 func NewReminderSetTool(cwd string) Tool {
 	return NewReminderSetToolWithNow(cwd, func() time.Time { return time.Now().UTC() })
 }
 
 func NewReminderSetToolWithNow(cwd string, now func() time.Time) Tool {
+	return NewReminderSetToolAtPathWithNow(ResolveReminderPath(cwd, ""), now)
+}
+
+func NewReminderSetToolForConfig(cwd string, cfg config.Runtime) Tool {
+	return NewReminderSetToolForConfigWithNow(cwd, cfg, func() time.Time { return time.Now().UTC() })
+}
+
+func NewReminderSetToolForConfigWithNow(cwd string, cfg config.Runtime, now func() time.Time) Tool {
+	return NewReminderSetToolAtPathWithNow(ResolveReminderPath(cwd, cfg.Session.Dir), now)
+}
+
+func NewReminderSetToolAtPath(path string) Tool {
+	return NewReminderSetToolAtPathWithNow(path, func() time.Time { return time.Now().UTC() })
+}
+
+func NewReminderSetToolAtPathWithNow(path string, now func() time.Time) Tool {
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
 	}
-	return reminderSetTool{store: reminder.NewStore(cwd), now: now}
+	return reminderSetTool{store: reminder.NewStoreAtPath(path), now: now}
 }
 
 func NewReminderListTool(cwd string) Tool {
-	return reminderListTool{store: reminder.NewStore(cwd)}
+	return NewReminderListToolAtPath(ResolveReminderPath(cwd, ""))
+}
+
+func NewReminderListToolForConfig(cwd string, cfg config.Runtime) Tool {
+	return NewReminderListToolAtPath(ResolveReminderPath(cwd, cfg.Session.Dir))
+}
+
+func NewReminderListToolAtPath(path string) Tool {
+	return reminderListTool{store: reminder.NewStoreAtPath(path)}
 }
 
 func NewReminderDeleteTool(cwd string) Tool {
-	return reminderDeleteTool{store: reminder.NewStore(cwd)}
+	return NewReminderDeleteToolAtPath(ResolveReminderPath(cwd, ""))
+}
+
+func NewReminderDeleteToolForConfig(cwd string, cfg config.Runtime) Tool {
+	return NewReminderDeleteToolAtPath(ResolveReminderPath(cwd, cfg.Session.Dir))
+}
+
+func NewReminderDeleteToolAtPath(path string) Tool {
+	return reminderDeleteTool{store: reminder.NewStoreAtPath(path)}
 }
 
 func (t reminderSetTool) Definition() Definition {
