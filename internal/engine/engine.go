@@ -33,8 +33,10 @@ const (
 )
 
 type RunRequest struct {
-	Prompt string
-	Images []tool.ContentPart
+	Prompt      string
+	Images      []tool.ContentPart
+	ExpandFiles bool
+	MaxSteps    int
 }
 
 type SessionOptions struct {
@@ -44,6 +46,7 @@ type SessionOptions struct {
 	NoSession   bool
 	NewSession  bool
 	Workspace   tool.WorkspaceConfig
+	MaxSteps    int
 }
 
 type Run struct {
@@ -108,6 +111,7 @@ func (s *LocalService) Start(ctx context.Context, options SessionOptions) (Sessi
 			NewSession:  options.NewSession,
 		},
 		Workspace: options.Workspace,
+		MaxSteps:  options.MaxSteps,
 	})
 	if err != nil {
 		return nil, err
@@ -124,7 +128,12 @@ type localSession struct {
 }
 
 func (s localSession) Submit(ctx context.Context, req RunRequest) (Run, error) {
-	handle, err := s.base.Submit(ctx, agent.RunRequest{Prompt: req.Prompt, Images: req.Images})
+	handle, err := s.base.Submit(ctx, agent.RunRequest{
+		Prompt:      req.Prompt,
+		Images:      req.Images,
+		ExpandFiles: req.ExpandFiles,
+		MaxSteps:    req.MaxSteps,
+	})
 	if err != nil {
 		return Run{}, err
 	}

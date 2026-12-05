@@ -6,29 +6,28 @@ func EnsureLayout(paths StatePaths, now time.Time) error {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	meta, _, err := ReadJSONFile(paths.MetaPath, MetaFile{})
-	if err != nil {
-		return err
-	}
 	timestamp := now.UTC().Format(time.RFC3339Nano)
-	if meta.Version == 0 {
-		meta.Version = CurrentStoreVersion
-		meta.CreatedAt = timestamp
-	}
-	meta.UpdatedAt = timestamp
-	if err := WriteJSONFileAtomic(paths.MetaPath, meta); err != nil {
+	if err := UpdateJSONFile(paths.MetaPath, MetaFile{}, func(meta MetaFile, _ bool) (MetaFile, bool, error) {
+		if meta.Version == 0 {
+			meta.Version = CurrentStoreVersion
+			meta.CreatedAt = timestamp
+		}
+		meta.UpdatedAt = timestamp
+		return meta, true, nil
+	}); err != nil {
 		return err
 	}
-	bindings, exists, err := ReadJSONFile(paths.BindingsCurrentPath, BindingsFile{})
-	if err != nil {
-		return err
-	}
-	if !exists {
-		bindings = BindingsFile{Version: CurrentStoreVersion, Bindings: []string{}}
-		return WriteJSONFileAtomic(paths.BindingsCurrentPath, bindings)
-	}
-	if bindings.Version == 0 {
-		bindings.Version = CurrentStoreVersion
-	}
-	return WriteJSONFileAtomic(paths.BindingsCurrentPath, bindings)
+	return UpdateJSONFile(paths.BindingsCurrentPath, BindingsFile{}, func(bindings BindingsFile, exists bool) (BindingsFile, bool, error) {
+		if !exists {
+			return BindingsFile{Version: CurrentStoreVersion, Bindings: []string{}}, true, nil
+		}
+		if bindings.Version == 0 {
+			bindings.Version = CurrentStoreVersion
+			if bindings.Bindings == nil {
+				bindings.Bindings = []string{}
+			}
+			return bindings, true, nil
+		}
+		return bindings, false, nil
+	})
 }
