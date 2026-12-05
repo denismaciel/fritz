@@ -1,6 +1,10 @@
-#!/usr/bin/env -S uv run
+#!/usr/bin/env -S uv run --script
 # /// script
-# dependencies = ["tree-sitter", "tree-sitter-rust", "tree-sitter-go"]
+# dependencies = [
+#   "tree-sitter>=0.25.0",
+#   "tree-sitter-rust>=0.24.0",
+#   "tree-sitter-go>=0.23.0",
+# ]
 # ///
 
 from __future__ import annotations

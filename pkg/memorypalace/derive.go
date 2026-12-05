@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -64,7 +66,7 @@ func deriveDocument(source Source, entries []Entry) ([]Chunk, []ChunkEntry, erro
 			links = append(links, ChunkEntry{
 				ChunkID: chunkID,
 				EntryID: entry.ID,
-				Ordinal: 0,
+				Ordinal: idx,
 			})
 		}
 	}
@@ -72,11 +74,12 @@ func deriveDocument(source Source, entries []Entry) ([]Chunk, []ChunkEntry, erro
 }
 
 func splitDocumentText(text string, limit int) []string {
+	text = normalizeLineEndings(text)
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return nil
 	}
-	if len(text) <= limit {
+	if limit <= 0 || utf8.RuneCountInString(text) <= limit {
 		return []string{text}
 	}
 	paragraphs := splitParagraphs(text)
@@ -85,32 +88,33 @@ func splitDocumentText(text string, limit int) []string {
 	}
 	var out []string
 	var current []string
-	currentLen := 0
+	currentRunes := 0
 	flush := func() {
 		if len(current) == 0 {
 			return
 		}
 		out = append(out, strings.Join(current, "\n\n"))
 		current = nil
-		currentLen = 0
+		currentRunes = 0
 	}
 	for _, para := range paragraphs {
-		if len(para) > limit {
+		paraRunes := utf8.RuneCountInString(para)
+		if paraRunes > limit {
 			flush()
 			out = append(out, splitLongParagraph(para, limit)...)
 			continue
 		}
-		nextLen := currentLen + len(para)
+		nextRunes := currentRunes + paraRunes
 		if len(current) > 0 {
-			nextLen += 2
+			nextRunes += 2 // "\n\n"
 		}
-		if nextLen > limit {
+		if nextRunes > limit {
 			flush()
 		}
 		current = append(current, para)
-		currentLen += len(para)
+		currentRunes += paraRunes
 		if len(current) > 1 {
-			currentLen += 2
+			currentRunes += 2
 		}
 	}
 	flush()
@@ -120,27 +124,76 @@ func splitDocumentText(text string, limit int) []string {
 	return out
 }
 
+func normalizeLineEndings(text string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	return text
+}
+
 func splitParagraphs(text string) []string {
-	raw := strings.Split(text, "\n\n")
-	out := make([]string, 0, len(raw))
-	for _, para := range raw {
-		para = strings.TrimSpace(para)
+	lines := strings.Split(text, "\n")
+	var out []string
+	var current []string
+	flush := func() {
+		if len(current) == 0 {
+			return
+		}
+		para := strings.TrimSpace(strings.Join(current, "\n"))
 		if para != "" {
 			out = append(out, para)
 		}
+		current = nil
 	}
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			flush()
+			continue
+		}
+		current = append(current, line)
+	}
+	flush()
 	return out
 }
 
 func splitLongParagraph(text string, limit int) []string {
+	runes := []rune(strings.TrimSpace(text))
+	if len(runes) == 0 {
+		return nil
+	}
+	if limit <= 0 || len(runes) <= limit {
+		return []string{string(runes)}
+	}
 	var out []string
-	runes := []rune(text)
-	for start := 0; start < len(runes); start += limit {
-		end := start + limit
-		if end > len(runes) {
-			end = len(runes)
+	start := 0
+	for start < len(runes) {
+		for start < len(runes) && unicode.IsSpace(runes[start]) {
+			start++
 		}
-		out = append(out, strings.TrimSpace(string(runes[start:end])))
+		if start >= len(runes) {
+			break
+		}
+		end := start + limit
+		if end >= len(runes) {
+			part := strings.TrimSpace(string(runes[start:]))
+			if part != "" {
+				out = append(out, part)
+			}
+			break
+		}
+		splitAt := end
+		if !unicode.IsSpace(runes[end]) && !unicode.IsSpace(runes[end-1]) {
+			for i := end - 1; i > start; i-- {
+				if unicode.IsSpace(runes[i]) {
+					splitAt = i
+					break
+				}
+			}
+		}
+		part := strings.TrimSpace(string(runes[start:splitAt]))
+		if part != "" {
+			out = append(out, part)
+		}
+		start = splitAt
 	}
 	return out
 }

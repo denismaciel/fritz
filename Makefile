@@ -3,6 +3,8 @@ BIN := bin/$(APP)
 PROMPT ?= hi
 PREFIX ?= $(HOME)/.local
 INSTALL_BIN := $(PREFIX)/bin/$(APP)
+GOFLAGS ?= -tags=sqlite_fts5
+export GOFLAGS
 
 .PHONY: help build install run chat doctor fmt check test clean
 

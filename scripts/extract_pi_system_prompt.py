@@ -1,3 +1,8 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# dependencies = []
+# ///
+
 from __future__ import annotations
 
 import argparse

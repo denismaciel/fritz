@@ -1,6 +1,9 @@
-#!/usr/bin/env -S uv run
+#!/usr/bin/env -S uv run --script
 # /// script
-# dependencies = ["tree-sitter", "tree-sitter-typescript"]
+# dependencies = [
+#   "tree-sitter>=0.25.0",
+#   "tree-sitter-typescript>=0.23.2",
+# ]
 # ///
 
 from __future__ import annotations

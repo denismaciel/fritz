@@ -4,16 +4,33 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"time"
 )
+
+const pendingVectorIndexError = "vector indexing pending"
+
+type atomicDocumentStore interface {
+	ReplaceSourceDocumentWithVectors(ctx context.Context, src Source, entries []Entry, chunks []Chunk, links []ChunkEntry, sync SourceSync, records []IndexRecord) error
+}
+
+type keyedLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
 
 type Engine struct {
 	store    MemoryStore
 	index    RetrievalIndex
 	embedder Embedder
+
+	locksMu sync.Mutex
+	locks   map[string]*keyedLockEntry
 }
 
 func NewEngine(store MemoryStore, index RetrievalIndex, embedder Embedder) (*Engine, error) {
@@ -23,7 +40,49 @@ func NewEngine(store MemoryStore, index RetrievalIndex, embedder Embedder) (*Eng
 	if index == nil {
 		return nil, fmt.Errorf("%w: index is nil", ErrInvalidRequest)
 	}
-	return &Engine{store: store, index: index, embedder: embedder}, nil
+	return &Engine{
+		store:    store,
+		index:    index,
+		embedder: embedder,
+		locks:    make(map[string]*keyedLockEntry),
+	}, nil
+}
+
+func (e *Engine) lockKey(key string) func() {
+	e.locksMu.Lock()
+	if e.locks == nil {
+		e.locks = make(map[string]*keyedLockEntry)
+	}
+	entry, ok := e.locks[key]
+	if !ok {
+		entry = &keyedLockEntry{}
+		e.locks[key] = entry
+	}
+	entry.refs++
+	e.locksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		e.locksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(e.locks, key)
+		}
+		e.locksMu.Unlock()
+	}
+}
+
+func (e *Engine) sameBackend() bool {
+	if e.store == nil || e.index == nil {
+		return false
+	}
+	ts := reflect.TypeOf(e.store)
+	ti := reflect.TypeOf(e.index)
+	if ts != ti || !ts.Comparable() {
+		return false
+	}
+	return any(e.store) == any(e.index)
 }
 
 func (e *Engine) Migrate(ctx context.Context) error {
@@ -48,42 +107,41 @@ func (e *Engine) IndexSource(ctx context.Context, src Source, chunks []Chunk) er
 	if strings.TrimSpace(src.ID) == "" {
 		return fmt.Errorf("%w: source id required", ErrInvalidRequest)
 	}
+	unlockSrc := e.lockKey("src:" + src.ID)
+	defer unlockSrc()
+
 	now := time.Now().UTC()
 	if src.CreatedAt.IsZero() {
 		src.CreatedAt = now
 	}
 	src.UpdatedAt = now
-	for i := range chunks {
-		chunks[i].SourceID = src.ID
-		if strings.TrimSpace(chunks[i].ID) == "" {
+	chunksCopy := append([]Chunk(nil), chunks...)
+	for i := range chunksCopy {
+		chunksCopy[i].SourceID = src.ID
+		if strings.TrimSpace(chunksCopy[i].ID) == "" {
 			return fmt.Errorf("%w: chunk id required", ErrInvalidRequest)
 		}
-		if chunks[i].CreatedAt.IsZero() {
-			chunks[i].CreatedAt = now
+		if chunksCopy[i].CreatedAt.IsZero() {
+			chunksCopy[i].CreatedAt = now
 		}
-		chunks[i].UpdatedAt = now
+		chunksCopy[i].UpdatedAt = now
 	}
 
-	vectors, err := e.embedChunks(ctx, chunks)
+	records, err := e.buildIndexRecords(ctx, chunksCopy)
 	if err != nil {
 		return err
-	}
-	records := make([]IndexRecord, 0, len(chunks))
-	for i, chunk := range chunks {
-		record := IndexRecord{Chunk: chunk}
-		if len(vectors) == len(chunks) {
-			record.Vector = vectors[i]
-		}
-		records = append(records, record)
 	}
 	if err := e.store.UpsertSource(ctx, src); err != nil {
 		return err
 	}
-	if err := e.store.ReplaceChunks(ctx, src.ID, chunks); err != nil {
+	if err := e.store.ReplaceChunks(ctx, src.ID, chunksCopy); err != nil {
 		return err
 	}
 	if err := e.index.DeleteBySource(ctx, src.ID); err != nil {
 		return err
+	}
+	if len(records) == 0 {
+		return nil
 	}
 	return e.index.Upsert(ctx, records)
 }
@@ -95,12 +153,16 @@ func (e *Engine) SyncDocument(ctx context.Context, doc SyncSource) (SyncResult, 
 	if strings.TrimSpace(doc.ExternalRef) == "" {
 		return SyncResult{}, fmt.Errorf("%w: external ref required", ErrInvalidRequest)
 	}
+
+	unlockRef := e.lockKey("ref:" + doc.SyncKind + "\x00" + doc.ExternalRef)
+	defer unlockRef()
+
 	seenAt := doc.SeenAt.UTC()
 	if seenAt.IsZero() {
 		seenAt = time.Now().UTC()
 	}
 	existingSync, err := e.store.GetSourceSyncByExternalRef(ctx, doc.SyncKind, doc.ExternalRef)
-	if err != nil && err != ErrNotFound {
+	if err != nil && !errors.Is(err, ErrNotFound) {
 		return SyncResult{}, err
 	}
 	sourceID := strings.TrimSpace(doc.SourceID)
@@ -110,12 +172,16 @@ func (e *Engine) SyncDocument(ctx context.Context, doc SyncSource) (SyncResult, 
 	if sourceID == "" {
 		sourceID = stableID("src", doc.SyncKind, doc.ExternalRef)
 	}
+
+	unlockSrc := e.lockKey("src:" + sourceID)
+	defer unlockSrc()
+
 	contentHash := hashString(doc.Content)
 	result := SyncResult{
 		SourceID:    sourceID,
 		ContentHash: contentHash,
 	}
-	sync := SourceSync{
+	syncState := SourceSync{
 		SourceID:      sourceID,
 		SyncKind:      doc.SyncKind,
 		ExternalRef:   doc.ExternalRef,
@@ -127,7 +193,10 @@ func (e *Engine) SyncDocument(ctx context.Context, doc SyncSource) (SyncResult, 
 		Metadata:      cloneMap(doc.Metadata),
 	}
 
-	if existingSync.SourceID != "" && existingSync.ContentHash == contentHash && existingSync.Status == SyncStatusActive {
+	if existingSync.SourceID != "" &&
+		existingSync.ContentHash == contentHash &&
+		existingSync.Status == SyncStatusActive &&
+		strings.TrimSpace(existingSync.LastError) == "" {
 		source, err := e.existingSourceOrDefault(ctx, sourceID, doc, seenAt, contentHash)
 		if err != nil {
 			return SyncResult{}, err
@@ -135,7 +204,7 @@ func (e *Engine) SyncDocument(ctx context.Context, doc SyncSource) (SyncResult, 
 		if err := e.store.UpsertSource(ctx, source); err != nil {
 			return SyncResult{}, err
 		}
-		if err := e.store.UpsertSourceSync(ctx, sync); err != nil {
+		if err := e.store.UpsertSourceSync(ctx, syncState); err != nil {
 			return SyncResult{}, err
 		}
 		result.Action = "unchanged"
@@ -163,9 +232,6 @@ func (e *Engine) SyncDocument(ctx context.Context, doc SyncSource) (SyncResult, 
 		chunks[i].UpdatedAt = seenAt
 	}
 
-	if err := e.store.ReplaceSourceDocument(ctx, source, entries, chunks, links, sync); err != nil {
-		return SyncResult{}, err
-	}
 	result.ChunkCount = len(chunks)
 	if existingSync.SourceID == "" {
 		result.Action = "created"
@@ -173,12 +239,77 @@ func (e *Engine) SyncDocument(ctx context.Context, doc SyncSource) (SyncResult, 
 		result.Action = "updated"
 	}
 
-	if err := e.index.DeleteBySource(ctx, sourceID); err != nil {
+	// Compute embeddings BEFORE mutating canonical rows or deleting vectors.
+	records, embedErr := e.buildIndexRecords(ctx, chunks)
+	if embedErr != nil {
+		syncState.LastError = embedErr.Error()
+		if err := e.store.ReplaceSourceDocument(ctx, source, entries, chunks, links, syncState); err != nil {
+			return SyncResult{}, err
+		}
+		if !e.sameBackend() {
+			_ = e.index.DeleteBySource(ctx, sourceID)
+		}
+		result.IndexError = embedErr.Error()
+		return result, nil
+	}
+
+	if len(records) == 0 {
+		syncState.LastError = ""
+		if err := e.store.ReplaceSourceDocument(ctx, source, entries, chunks, links, syncState); err != nil {
+			return SyncResult{}, err
+		}
+		if !e.sameBackend() {
+			if err := e.index.DeleteBySource(ctx, sourceID); err != nil {
+				syncState.LastError = err.Error()
+				_ = e.store.UpsertSourceSync(ctx, syncState)
+				result.IndexError = err.Error()
+				return result, nil
+			}
+		}
+		return result, nil
+	}
+
+	if atomicStore, ok := e.store.(atomicDocumentStore); ok && e.sameBackend() {
+		syncState.LastError = ""
+		err := atomicStore.ReplaceSourceDocumentWithVectors(ctx, source, entries, chunks, links, syncState, records)
+		if err == nil {
+			return result, nil
+		}
+		var vecErr *VectorIndexError
+		if !errors.As(err, &vecErr) {
+			return SyncResult{}, err
+		}
+		// Keep keyword rows indexed while durably recording the vector failure.
+		syncState.LastError = vecErr.Error()
+		if storeErr := e.store.ReplaceSourceDocument(ctx, source, entries, chunks, links, syncState); storeErr != nil {
+			return SyncResult{}, storeErr
+		}
+		result.IndexError = vecErr.Error()
+		return result, nil
+	}
+
+	// Crash-safe two-phase sync for separate store and index backends:
+	// persist LastError as pending before vector upsert so any crash or
+	// failure triggers a retry on the next sync.
+	syncState.LastError = pendingVectorIndexError
+	if err := e.store.ReplaceSourceDocument(ctx, source, entries, chunks, links, syncState); err != nil {
 		return SyncResult{}, err
 	}
-	indexErr := e.upsertChunkVectors(ctx, sourceID, chunks, sync)
-	if indexErr != "" {
-		result.IndexError = indexErr
+	if err := e.index.DeleteBySource(ctx, sourceID); err != nil {
+		syncState.LastError = err.Error()
+		_ = e.store.UpsertSourceSync(ctx, syncState)
+		result.IndexError = err.Error()
+		return result, nil
+	}
+	if err := e.index.Upsert(ctx, records); err != nil {
+		syncState.LastError = err.Error()
+		_ = e.store.UpsertSourceSync(ctx, syncState)
+		result.IndexError = err.Error()
+		return result, nil
+	}
+	syncState.LastError = ""
+	if err := e.store.UpsertSourceSync(ctx, syncState); err != nil {
+		return SyncResult{}, err
 	}
 	return result, nil
 }
@@ -190,6 +321,9 @@ func (e *Engine) MarkMissing(ctx context.Context, syncKind string, externalRef s
 	if strings.TrimSpace(externalRef) == "" {
 		return fmt.Errorf("%w: external ref required", ErrInvalidRequest)
 	}
+	unlockRef := e.lockKey("ref:" + syncKind + "\x00" + externalRef)
+	defer unlockRef()
+
 	if seenAt.IsZero() {
 		seenAt = time.Now().UTC()
 	}
@@ -200,6 +334,9 @@ func (e *Engine) RebuildSource(ctx context.Context, sourceID string) error {
 	if strings.TrimSpace(sourceID) == "" {
 		return fmt.Errorf("%w: source id required", ErrInvalidRequest)
 	}
+	unlockSrc := e.lockKey("src:" + sourceID)
+	defer unlockSrc()
+
 	source, err := e.store.GetSource(ctx, sourceID)
 	if err != nil {
 		return err
@@ -208,16 +345,20 @@ func (e *Engine) RebuildSource(ctx context.Context, sourceID string) error {
 	if err != nil {
 		return err
 	}
-	sync, err := e.store.GetSourceSync(ctx, sourceID)
-	if err != nil && err != ErrNotFound {
+	syncState, err := e.store.GetSourceSync(ctx, sourceID)
+	hasSync := true
+	if errors.Is(err, ErrNotFound) {
+		hasSync = false
+	} else if err != nil {
 		return err
 	}
+
 	now := time.Now().UTC()
 	source.UpdatedAt = now
-	if sync.SourceID != "" {
-		sync.LastScannedAt = now
-		if sync.Status == "" {
-			sync.Status = SyncStatusActive
+	if hasSync {
+		syncState.LastScannedAt = now
+		if syncState.Status == "" {
+			syncState.Status = SyncStatusActive
 		}
 	}
 	chunks, links, err := deriveDocument(source, entries)
@@ -230,13 +371,66 @@ func (e *Engine) RebuildSource(ctx context.Context, sourceID string) error {
 		}
 		chunks[i].UpdatedAt = now
 	}
-	if err := e.store.ReplaceSourceDocument(ctx, source, entries, chunks, links, sync); err != nil {
+
+	records, embedErr := e.buildIndexRecords(ctx, chunks)
+	if embedErr != nil {
+		if hasSync {
+			syncState.LastError = embedErr.Error()
+			_ = e.store.UpsertSourceSync(ctx, syncState)
+		}
+		return embedErr
+	}
+
+	if len(records) > 0 {
+		if atomicStore, ok := e.store.(atomicDocumentStore); ok && e.sameBackend() {
+			if hasSync {
+				syncState.LastError = ""
+			}
+			if err := atomicStore.ReplaceSourceDocumentWithVectors(ctx, source, entries, chunks, links, syncState, records); err != nil {
+				if hasSync {
+					syncState.LastError = err.Error()
+					_ = e.store.UpsertSourceSync(ctx, syncState)
+				}
+				return err
+			}
+			return nil
+		}
+	}
+
+	if hasSync {
+		if len(records) > 0 {
+			syncState.LastError = pendingVectorIndexError
+		} else {
+			syncState.LastError = ""
+		}
+	}
+	if err := e.store.ReplaceSourceDocument(ctx, source, entries, chunks, links, syncState); err != nil {
 		return err
 	}
-	if err := e.index.DeleteBySource(ctx, sourceID); err != nil {
-		return err
+	if !e.sameBackend() || len(records) == 0 {
+		if err := e.index.DeleteBySource(ctx, sourceID); err != nil {
+			if hasSync {
+				syncState.LastError = err.Error()
+				_ = e.store.UpsertSourceSync(ctx, syncState)
+			}
+			return err
+		}
 	}
-	_ = e.upsertChunkVectors(ctx, sourceID, chunks, sync)
+	if len(records) > 0 {
+		if err := e.index.Upsert(ctx, records); err != nil {
+			if hasSync {
+				syncState.LastError = err.Error()
+				_ = e.store.UpsertSourceSync(ctx, syncState)
+			}
+			return err
+		}
+		if hasSync {
+			syncState.LastError = ""
+			if err := e.store.UpsertSourceSync(ctx, syncState); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -248,6 +442,9 @@ func (e *Engine) DeleteSource(ctx context.Context, sourceID string) error {
 	if strings.TrimSpace(sourceID) == "" {
 		return fmt.Errorf("%w: source id required", ErrInvalidRequest)
 	}
+	unlockSrc := e.lockKey("src:" + sourceID)
+	defer unlockSrc()
+
 	if err := e.index.DeleteBySource(ctx, sourceID); err != nil {
 		return err
 	}
@@ -271,13 +468,33 @@ func (e *Engine) Search(ctx context.Context, req SearchRequest) ([]SearchHit, er
 			return nil, err
 		}
 	case SearchModeHybrid:
-		if err := e.attachQueryVector(ctx, &req); err != nil && err != ErrMissingEmbedder {
+		if err := e.attachQueryVector(ctx, &req); err != nil && !errors.Is(err, ErrMissingEmbedder) {
 			return nil, err
 		}
 	default:
 		return nil, fmt.Errorf("%w: unknown mode %q", ErrInvalidRequest, req.Mode)
 	}
 	return e.index.Search(ctx, req)
+}
+
+func (e *Engine) buildIndexRecords(ctx context.Context, chunks []Chunk) ([]IndexRecord, error) {
+	if e.embedder == nil || len(chunks) == 0 {
+		return nil, nil
+	}
+	vectors, err := e.embedChunks(ctx, chunks)
+	if err != nil {
+		return nil, err
+	}
+	embedderName := strings.TrimSpace(e.embedder.Name())
+	records := make([]IndexRecord, 0, len(chunks))
+	for i, chunk := range chunks {
+		records = append(records, IndexRecord{
+			Chunk:    chunk,
+			Vector:   vectors[i],
+			Embedder: embedderName,
+		})
+	}
+	return records, nil
 }
 
 func (e *Engine) embedChunks(ctx context.Context, chunks []Chunk) ([][]float32, error) {
@@ -288,11 +505,30 @@ func (e *Engine) embedChunks(ctx context.Context, chunks []Chunk) ([][]float32, 
 	for _, chunk := range chunks {
 		texts = append(texts, chunk.Content)
 	}
-	return e.embedder.Embed(ctx, texts)
+	vectors, err := e.embedder.Embed(ctx, texts)
+	if err != nil {
+		return nil, err
+	}
+	if len(vectors) != len(chunks) {
+		return nil, fmt.Errorf("%w: embedder returned %d vectors for %d chunks", ErrInvalidRequest, len(vectors), len(chunks))
+	}
+	expectedDim := e.embedder.Dim()
+	for i, vec := range vectors {
+		if len(vec) == 0 {
+			return nil, fmt.Errorf("%w: embedder returned empty vector for chunk %d", ErrInvalidRequest, i)
+		}
+		if expectedDim > 0 && len(vec) != expectedDim {
+			return nil, fmt.Errorf("%w: embedder vector %d dimension mismatch have=%d want=%d", ErrInvalidRequest, i, len(vec), expectedDim)
+		}
+	}
+	return vectors, nil
 }
 
 func (e *Engine) attachQueryVector(ctx context.Context, req *SearchRequest) error {
 	if len(req.QueryVector) > 0 {
+		if e.embedder != nil && strings.TrimSpace(req.Embedder) == "" {
+			req.Embedder = strings.TrimSpace(e.embedder.Name())
+		}
 		return nil
 	}
 	if e.embedder == nil {
@@ -305,7 +541,16 @@ func (e *Engine) attachQueryVector(ctx context.Context, req *SearchRequest) erro
 	if len(vectors) != 1 {
 		return fmt.Errorf("%w: embedder returned %d query vectors", ErrInvalidRequest, len(vectors))
 	}
+	if len(vectors[0]) == 0 {
+		return fmt.Errorf("%w: embedder returned empty query vector", ErrInvalidRequest)
+	}
+	if expectedDim := e.embedder.Dim(); expectedDim > 0 && len(vectors[0]) != expectedDim {
+		return fmt.Errorf("%w: embedder query vector dimension mismatch have=%d want=%d", ErrInvalidRequest, len(vectors[0]), expectedDim)
+	}
 	req.QueryVector = vectors[0]
+	if strings.TrimSpace(req.Embedder) == "" {
+		req.Embedder = strings.TrimSpace(e.embedder.Name())
+	}
 	return nil
 }
 
@@ -322,7 +567,7 @@ func (e *Engine) existingSourceOrDefault(ctx context.Context, sourceID string, d
 		existing.UpdatedAt = now
 		existing.Metadata = mergeMaps(existing.Metadata, doc.Metadata)
 		return existing, nil
-	case err != ErrNotFound:
+	case !errors.Is(err, ErrNotFound):
 		return Source{}, err
 	default:
 		return Source{
@@ -354,37 +599,6 @@ func (e *Engine) documentEntries(source Source, doc SyncSource, now time.Time, c
 		CreatedAt:   now,
 		Metadata:    cloneMap(doc.Metadata),
 	}}
-}
-
-func (e *Engine) upsertChunkVectors(ctx context.Context, sourceID string, chunks []Chunk, sync SourceSync) string {
-	vectors, err := e.embedChunks(ctx, chunks)
-	if err != nil {
-		sync.LastError = err.Error()
-		_ = e.store.UpsertSourceSync(ctx, sync)
-		return err.Error()
-	}
-	if len(vectors) == 0 {
-		sync.LastError = ""
-		_ = e.store.UpsertSourceSync(ctx, sync)
-		return ""
-	}
-	records := make([]IndexRecord, 0, len(chunks))
-	for i, chunk := range chunks {
-		record := IndexRecord{Chunk: chunk}
-		if i < len(vectors) {
-			record.Vector = vectors[i]
-		}
-		records = append(records, record)
-	}
-	if err := e.index.Upsert(ctx, records); err != nil {
-		sync.LastError = err.Error()
-		_ = e.store.UpsertSourceSync(ctx, sync)
-		return err.Error()
-	}
-	sync.LastError = ""
-	_ = e.store.UpsertSourceSync(ctx, sync)
-	_ = sourceID
-	return ""
 }
 
 func displayPath(ref string) string {
