@@ -263,8 +263,8 @@ func TestCompactionParity(t *testing.T) {
 			t.Fatalf("compactWithOptions() error = %v", err)
 		}
 		context := manager.BuildContext()
-		if got := context.Transcript[len(context.Transcript)-2:]; got[0].User != "u4" || got[1].User != "u5" {
-			t.Fatalf("transcript = %#v", context.Transcript)
+		if len(context.Transcript) != 2 || context.Transcript[0].User != "u4" || context.Transcript[1].User != "u5" {
+			t.Fatalf("transcript = %#v, want exactly [u4, u5]", context.Transcript)
 		}
 	})
 

@@ -83,12 +83,23 @@ type Request struct {
 	ModelID      string
 }
 
-const ApproxBytesPerToken = 4
+const (
+	ApproxBytesPerToken = 4
+	ApproxImageTokens   = 1600
+)
+
+type Usage struct {
+	InputTokens       int `json:"inputTokens,omitempty"`
+	OutputTokens      int `json:"outputTokens,omitempty"`
+	ReasoningTokens   int `json:"reasoningTokens,omitempty"`
+	CachedInputTokens int `json:"cachedInputTokens,omitempty"`
+}
 
 type Response struct {
 	Message   Message
 	Text      string
 	ToolCalls []tool.Call
+	Usage     *Usage `json:"usage,omitempty"`
 }
 
 type StreamEvent struct {
@@ -155,12 +166,7 @@ func EstimateMessageTokens(msg Message) int {
 			total += ApproxTokenCount(part.Text)
 		}
 		if part.ImageData != "" || part.ImageMIMEType != "" {
-			if data, err := json.Marshal(map[string]string{
-				"imageData":     part.ImageData,
-				"imageMimeType": part.ImageMIMEType,
-			}); err == nil {
-				total += ApproxTokenCount(string(data))
-			}
+			total += ApproxImageTokens
 		}
 		if part.ToolCall != nil {
 			if data, err := json.Marshal(part.ToolCall); err == nil {
@@ -168,10 +174,36 @@ func EstimateMessageTokens(msg Message) int {
 			}
 		}
 		if part.ToolResult != nil {
-			if data, err := json.Marshal(part.ToolResult); err == nil {
-				total += ApproxTokenCount(string(data))
-			}
+			total += estimateToolResultTokens(part.ToolResult)
 		}
+	}
+	return total
+}
+
+func estimateToolResultTokens(result *tool.Result) int {
+	if result == nil {
+		return 0
+	}
+	imageCount := 0
+	nonImageParts := make([]tool.ContentPart, 0, len(result.Parts))
+	for _, part := range result.Parts {
+		if part.Kind == tool.ImagePartKind {
+			imageCount++
+			continue
+		}
+		nonImageParts = append(nonImageParts, part)
+	}
+	if imageCount == 0 {
+		if data, err := json.Marshal(result); err == nil {
+			return ApproxTokenCount(string(data))
+		}
+		return 0
+	}
+	sanitized := *result
+	sanitized.Parts = nonImageParts
+	total := imageCount * ApproxImageTokens
+	if data, err := json.Marshal(sanitized); err == nil {
+		total += ApproxTokenCount(string(data))
 	}
 	return total
 }

@@ -1,58 +1,19 @@
 package ingress
 
-import (
-	"encoding/json"
-	"errors"
-	"os"
-	"path/filepath"
-)
+import "fritz/internal/fsstore"
 
 func ReadJSONFile[T any](path string, fallback T) (T, bool, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return fallback, false, nil
-		}
-		return fallback, false, err
-	}
-	value := fallback
-	if err := json.Unmarshal(data, &value); err != nil {
-		return fallback, true, err
-	}
-	return value, true, nil
+	return fsstore.ReadJSON(path, fallback)
 }
 
 func WriteJSONFileAtomic(path string, value any) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(append(data, '\n')); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Chmod(tmpPath, 0o644); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
+	return fsstore.WithLock(path, func() error {
+		return fsstore.WriteJSONAtomic(path, value)
+	})
+}
+
+func UpdateJSONFile[T any](path string, fallback T, fn func(current T, exists bool) (next T, write bool, err error)) error {
+	return fsstore.UpdateJSON(path, fallback, fn)
 }
 
 type MetaFile struct {

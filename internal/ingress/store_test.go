@@ -1,9 +1,11 @@
 package ingress
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -108,5 +110,150 @@ func TestResolveStatePathsUsesCustomSessionDirRoot(t *testing.T) {
 	paths := ResolveStatePaths(dir, cfg)
 	if paths.Root != filepath.Join(dir, ".fritz", "gateway") {
 		t.Fatalf("Root = %q", paths.Root)
+	}
+}
+
+func TestWriteJSONFileAtomicPermissionsAndTightening(t *testing.T) {
+	base := t.TempDir()
+	// Case 1: Newly created nested directories should be 0700 and file 0600.
+	nestedDir := filepath.Join(base, "gateway", "telegram")
+	nestedPath := filepath.Join(nestedDir, "allowlist.json")
+	if err := WriteJSONFileAtomic(nestedPath, TelegramAllowlistFile{
+		Version: CurrentStoreVersion,
+		Users:   []string{"u1"},
+	}); err != nil {
+		t.Fatalf("WriteJSONFileAtomic(nested) error = %v", err)
+	}
+
+	for _, dir := range []string{filepath.Join(base, "gateway"), nestedDir} {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("Stat(%q) error = %v", dir, err)
+		}
+		if info.Mode().Perm() != 0o700 {
+			t.Fatalf("dir %q mode = %o, want 700", dir, info.Mode().Perm())
+		}
+	}
+	fileInfo, err := os.Stat(nestedPath)
+	if err != nil {
+		t.Fatalf("Stat(nestedPath) error = %v", err)
+	}
+	if fileInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("file mode = %o, want 600", fileInfo.Mode().Perm())
+	}
+
+	// Case 2: Existing permissive 0755 dir and 0644 file should be tightened.
+	existingDir := filepath.Join(base, "legacy")
+	existingPath := filepath.Join(existingDir, "state.json")
+	if err := os.MkdirAll(existingDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	if err := os.Chmod(existingDir, 0o755); err != nil {
+		t.Fatalf("Chmod() error = %v", err)
+	}
+	if err := os.WriteFile(existingPath, []byte(`{"version":1}`+"\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+
+	if err := WriteJSONFileAtomic(existingPath, MetaFile{Version: CurrentStoreVersion}); err != nil {
+		t.Fatalf("WriteJSONFileAtomic(existing) error = %v", err)
+	}
+
+	dirInfo, err := os.Stat(existingDir)
+	if err != nil {
+		t.Fatalf("Stat(existingDir) error = %v", err)
+	}
+	if dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("existingDir mode = %o, want 700", dirInfo.Mode().Perm())
+	}
+	existingFileInfo, err := os.Stat(existingPath)
+	if err != nil {
+		t.Fatalf("Stat(existingPath) error = %v", err)
+	}
+	if existingFileInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("existingPath mode = %o, want 600", existingFileInfo.Mode().Perm())
+	}
+}
+
+func TestWriteJSONFileAtomicConcurrentReadWrite(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "offset.json")
+
+	const workers = 16
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*2)
+	for i := 0; i < workers; i++ {
+		wg.Add(2)
+		go func(i int) {
+			defer wg.Done()
+			if err := WriteJSONFileAtomic(path, TelegramOffsetFile{
+				Version:    CurrentStoreVersion,
+				NextOffset: int64(i + 1),
+			}); err != nil {
+				errs <- fmt.Errorf("write %d: %w", i, err)
+			}
+		}(i)
+		go func(i int) {
+			defer wg.Done()
+			got, exists, err := ReadJSONFile(path, TelegramOffsetFile{})
+			if err != nil {
+				errs <- fmt.Errorf("read %d: %w", i, err)
+				return
+			}
+			if exists && got.Version != CurrentStoreVersion {
+				errs <- fmt.Errorf("read %d: invalid version %d", i, got.Version)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent error = %v", err)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir() error = %v", err)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".tmp") {
+			t.Fatalf("temp file leaked: %q", entry.Name())
+		}
+	}
+}
+
+func TestUpdateJSONFileConcurrent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "allowlist.json")
+	const workers = 16
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			err := UpdateJSONFile(path, TelegramAllowlistFile{Version: CurrentStoreVersion}, func(cur TelegramAllowlistFile, _ bool) (TelegramAllowlistFile, bool, error) {
+				if cur.Version == 0 {
+					cur.Version = CurrentStoreVersion
+				}
+				cur.Users = append(cur.Users, fmt.Sprintf("user-%02d", i))
+				return cur, true, nil
+			})
+			if err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("UpdateJSONFile() error = %v", err)
+	}
+
+	got, exists, err := ReadJSONFile(path, TelegramAllowlistFile{})
+	if err != nil {
+		t.Fatalf("ReadJSONFile() error = %v", err)
+	}
+	if !exists || len(got.Users) != workers {
+		t.Fatalf("got = %#v, exists=%t, want %d users", got, exists, workers)
 	}
 }

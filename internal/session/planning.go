@@ -47,14 +47,26 @@ func PlanCompaction(cfg config.SessionConfig, transcript chat.Transcript, estima
 		return CompactionPlan{KeepTurns: cfg.CompactKeepTurns}
 	}
 	if cfg.CompactThresholdTokens > 0 && estimatedTokens >= cfg.CompactThresholdTokens {
-		drop := len(transcript) - cfg.CompactKeepTurns
-		if drop < 0 {
-			drop = 0
+		keep := cfg.CompactKeepTurns
+		if keep < 0 {
+			keep = 0
 		}
+		if len(transcript) == 0 {
+			return CompactionPlan{
+				ShouldCompact: false,
+				DropTurns:     0,
+				KeepTurns:     keep,
+				Reason:        "token_threshold",
+			}
+		}
+		if len(transcript) <= keep {
+			keep = len(transcript) - 1
+		}
+		drop := len(transcript) - keep
 		return CompactionPlan{
 			ShouldCompact: drop > 0,
 			DropTurns:     drop,
-			KeepTurns:     cfg.CompactKeepTurns,
+			KeepTurns:     keep,
 			Reason:        "token_threshold",
 		}
 	}

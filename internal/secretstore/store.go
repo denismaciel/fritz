@@ -1,16 +1,14 @@
 package secretstore
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"time"
 
 	"fritz/internal/config"
+	"fritz/internal/fsstore"
 )
 
 const CurrentVersion = 1
@@ -81,15 +79,14 @@ func (s *Store) Set(name string, value string) error {
 	if value == "" {
 		return errors.New("secret value must not be empty")
 	}
-	data, err := s.load()
-	if err != nil {
-		return err
-	}
-	data.Secrets[name] = fileEntry{
-		Value:     value,
-		UpdatedAt: s.now().Format(time.RFC3339),
-	}
-	return writeAtomic(s.path, data, 0o600)
+	return fsstore.UpdateJSON(s.path, newFileData(), func(data fileData, _ bool) (fileData, bool, error) {
+		data = normalizeFileData(data)
+		data.Secrets[name] = fileEntry{
+			Value:     value,
+			UpdatedAt: s.now().Format(time.RFC3339),
+		}
+		return data, true, nil
+	})
 }
 
 func (s *Store) Get(name string) (Entry, bool, error) {
@@ -111,15 +108,17 @@ func (s *Store) Delete(name string) (bool, error) {
 	if err := ValidateName(name); err != nil {
 		return false, err
 	}
-	data, err := s.load()
-	if err != nil {
-		return false, err
-	}
-	if _, ok := data.Secrets[name]; !ok {
-		return false, nil
-	}
-	delete(data.Secrets, name)
-	return true, writeAtomic(s.path, data, 0o600)
+	var deleted bool
+	err := fsstore.UpdateJSON(s.path, newFileData(), func(data fileData, _ bool) (fileData, bool, error) {
+		data = normalizeFileData(data)
+		if _, ok := data.Secrets[name]; !ok {
+			return data, false, nil
+		}
+		delete(data.Secrets, name)
+		deleted = true
+		return data, true, nil
+	})
+	return deleted, err
 }
 
 func (s *Store) List() ([]ListEntry, error) {
@@ -140,55 +139,26 @@ func (s *Store) List() ([]ListEntry, error) {
 }
 
 func (s *Store) load() (fileData, error) {
-	data := fileData{
+	data, _, err := fsstore.ReadJSON(s.path, newFileData())
+	if err != nil {
+		return fileData{}, err
+	}
+	return normalizeFileData(data), nil
+}
+
+func newFileData() fileData {
+	return fileData{
 		Version: CurrentVersion,
 		Secrets: map[string]fileEntry{},
 	}
-	raw, err := os.ReadFile(s.path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return data, nil
-		}
-		return fileData{}, err
-	}
-	if err := json.Unmarshal(raw, &data); err != nil {
-		return fileData{}, err
+}
+
+func normalizeFileData(data fileData) fileData {
+	if data.Version == 0 {
+		data.Version = CurrentVersion
 	}
 	if data.Secrets == nil {
 		data.Secrets = map[string]fileEntry{}
 	}
-	return data, nil
-}
-
-func writeAtomic(path string, value any, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(append(data, '\n')); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Chmod(tmpPath, mode); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
+	return data
 }

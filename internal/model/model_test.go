@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"fritz/internal/tool"
@@ -74,5 +75,55 @@ func TestEstimateRequestTokensIncludesPromptMessagesAndTools(t *testing.T) {
 	}
 	if got := EstimateRequestTokens(req); got <= 0 {
 		t.Fatalf("EstimateRequestTokens() = %d", got)
+	}
+}
+
+func TestEstimateMessageTokensUsesBoundedImageEstimate(t *testing.T) {
+	hugeBase64 := strings.Repeat("A", 1_000_000)
+
+	msg := MessageWithImages(UserRole, "describe this", []tool.ContentPart{
+		tool.ImagePart("image/png", hugeBase64),
+	})
+	got := EstimateMessageTokens(msg)
+	want := ApproxTokenCount("describe this") + ApproxImageTokens
+	if got != want {
+		t.Fatalf("EstimateMessageTokens(image msg) = %d, want %d (must not count base64 bytes)", got, want)
+	}
+
+	toolMsg := Message{
+		Role: UserRole,
+		Parts: []Part{{
+			ToolResult: &tool.Result{
+				CallID: "call-img",
+				Name:   "read",
+				Parts: []tool.ContentPart{
+					tool.TextPart("loaded image"),
+					tool.ImagePart("image/png", hugeBase64),
+				},
+			},
+		}},
+	}
+	toolTokens := EstimateMessageTokens(toolMsg)
+	if toolTokens < ApproxImageTokens || toolTokens > ApproxImageTokens+100 {
+		t.Fatalf("EstimateMessageTokens(tool image msg) = %d, want bounded near %d", toolTokens, ApproxImageTokens)
+	}
+}
+
+func TestResponseUsageIsOptional(t *testing.T) {
+	var zero Response
+	if zero.Usage != nil {
+		t.Fatalf("zero Response.Usage = %#v, want nil", zero.Usage)
+	}
+	resp := Response{
+		Text: "ok",
+		Usage: &Usage{
+			InputTokens:       100,
+			OutputTokens:      25,
+			ReasoningTokens:   10,
+			CachedInputTokens: 40,
+		},
+	}
+	if resp.Usage.InputTokens != 100 || resp.Usage.OutputTokens != 25 || resp.Usage.ReasoningTokens != 10 || resp.Usage.CachedInputTokens != 40 {
+		t.Fatalf("Response.Usage = %#v", resp.Usage)
 	}
 }

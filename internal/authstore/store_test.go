@@ -2,6 +2,7 @@ package authstore
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -150,5 +151,104 @@ func TestMemoryStoreUpdateDelete(t *testing.T) {
 	}
 	if !deleted {
 		t.Fatal("expected delete")
+	}
+}
+
+func TestFileStorePermissionsAndTightening(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+	paths := ResolvePaths(dir)
+
+	parent := filepath.Dir(paths.File)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	if err := os.Chmod(parent, 0o755); err != nil {
+		t.Fatalf("Chmod(parent) error = %v", err)
+	}
+	if err := os.WriteFile(paths.File, []byte(`{"version":1,"credentials":{}}`+"\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(auth) error = %v", err)
+	}
+	if err := os.WriteFile(paths.LockFile, nil, 0o644); err != nil {
+		t.Fatalf("WriteFile(lock) error = %v", err)
+	}
+
+	store := NewFileStore(dir)
+	if err := store.PutAPIKey(provider.Gemini, "key-tight"); err != nil {
+		t.Fatalf("PutAPIKey() error = %v", err)
+	}
+
+	parentInfo, err := os.Stat(parent)
+	if err != nil {
+		t.Fatalf("Stat(parent) error = %v", err)
+	}
+	if parentInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("parent mode = %o, want 700", parentInfo.Mode().Perm())
+	}
+
+	fileInfo, err := os.Stat(paths.File)
+	if err != nil {
+		t.Fatalf("Stat(file) error = %v", err)
+	}
+	if fileInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("file mode = %o, want 600", fileInfo.Mode().Perm())
+	}
+
+	lockInfo, err := os.Stat(paths.LockFile)
+	if err != nil {
+		t.Fatalf("Stat(lock) error = %v", err)
+	}
+	if lockInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("lock mode = %o, want 600", lockInfo.Mode().Perm())
+	}
+}
+
+func TestFileStoreConcurrentSeparateInstances(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+	expiry := time.Date(2026, 4, 6, 12, 0, 0, 0, time.UTC)
+
+	if err := NewFileStore(dir).PutOAuth(provider.OpenAICodex, OAuthCredential{
+		AccessToken:  "base",
+		RefreshToken: "refresh",
+		AccountID:    "acct_123",
+		ExpiresAt:    expiry,
+	}); err != nil {
+		t.Fatalf("PutOAuth() error = %v", err)
+	}
+
+	const n = 12
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s := NewFileStore(dir)
+			err := s.Update(provider.OpenAICodex, func(current Credential, ok bool) (Credential, bool, error) {
+				if !ok || current.OAuth == nil {
+					return Credential{}, false, fmt.Errorf("missing oauth credential")
+				}
+				next := *current.OAuth
+				next.AccessToken += "a"
+				return Credential{OAuth: &next}, true, nil
+			})
+			if err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Update() error = %v", err)
+	}
+
+	got, ok, err := NewFileStore(dir).Get(provider.OpenAICodex)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if !ok || got.OAuth == nil || len(got.OAuth.AccessToken) != len("base")+n {
+		t.Fatalf("Get() = %#v, ok=%t", got, ok)
 	}
 }
