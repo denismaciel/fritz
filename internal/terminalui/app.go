@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	"fritz/internal/agent"
@@ -35,17 +36,187 @@ type pasteClipboardResultMsg struct {
 	err    error
 }
 
-type Model struct {
-	runtime Runtime
-	events  chan tea.Msg
+type runLifecycle struct {
+	mu        sync.Mutex
+	parentCtx context.Context
+	runID     string
+	runCancel context.CancelFunc
+	stopCh    chan struct{}
+	stopped   bool
+	wg        sync.WaitGroup
+}
 
-	state       State
-	viewport    viewport.Model
-	input       textarea.Model
-	pendingImgs []tool.ContentPart
-	width       int
-	height      int
-	activeRunID string
+func newRunLifecycle(ctx context.Context) *runLifecycle {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return &runLifecycle{
+		parentCtx: ctx,
+		stopCh:    make(chan struct{}),
+	}
+}
+
+func (l *runLifecycle) startRun(runtime Runtime, req agent.RunRequest, events chan<- tea.Msg) (agent.RunHandle, error) {
+	if l == nil {
+		return runtime.Submit(context.Background(), req)
+	}
+	l.mu.Lock()
+	if l.stopped {
+		l.mu.Unlock()
+		return agent.RunHandle{}, context.Canceled
+	}
+	runCtx, runCancel := context.WithCancel(l.parentCtx)
+	l.mu.Unlock()
+
+	handle, err := runtime.Submit(runCtx, req)
+	if err != nil {
+		runCancel()
+		return agent.RunHandle{}, err
+	}
+
+	l.mu.Lock()
+	if l.stopped {
+		l.mu.Unlock()
+		runCancel()
+		if runtime != nil && handle.ID != "" {
+			runtime.CancelRun(handle.ID)
+		}
+		drainHandle(handle, false)
+		return agent.RunHandle{}, context.Canceled
+	}
+	l.runID = handle.ID
+	l.runCancel = runCancel
+	stopCh := l.stopCh
+	l.wg.Add(1)
+	l.mu.Unlock()
+
+	go func() {
+		doneRead := false
+		defer l.wg.Done()
+		defer func() {
+			drainHandle(handle, doneRead)
+		}()
+
+		for event := range handle.Events {
+			select {
+			case events <- agentEventMsg{event: event}:
+			case <-stopCh:
+				return
+			}
+		}
+
+		var result agent.RunResult
+		if handle.Done != nil {
+			result = <-handle.Done
+			doneRead = true
+		}
+		select {
+		case events <- runDoneMsg{result: result}:
+		case <-stopCh:
+		}
+	}()
+
+	return handle, nil
+}
+
+func drainHandle(handle agent.RunHandle, doneRead bool) {
+	if handle.Events != nil {
+		for range handle.Events {
+		}
+	}
+	if !doneRead && handle.Done != nil {
+		_, _ = <-handle.Done
+	}
+}
+
+func (l *runLifecycle) setRunID(runID string) {
+	if l == nil || runID == "" {
+		return
+	}
+	l.mu.Lock()
+	l.runID = runID
+	l.mu.Unlock()
+}
+
+func (l *runLifecycle) clearRun() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	cancel := l.runCancel
+	l.runID = ""
+	l.runCancel = nil
+	l.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (l *runLifecycle) cancelActive(runtime Runtime, fallbackRunID string, forceCancelCtx bool) {
+	if l == nil {
+		if runtime != nil && fallbackRunID != "" {
+			runtime.CancelRun(fallbackRunID)
+		}
+		return
+	}
+	l.mu.Lock()
+	runID := l.runID
+	if runID == "" {
+		runID = fallbackRunID
+	}
+	cancel := l.runCancel
+	if forceCancelCtx {
+		l.runID = ""
+		l.runCancel = nil
+	}
+	l.mu.Unlock()
+
+	canceledRemote := false
+	if runtime != nil && runID != "" {
+		canceledRemote = runtime.CancelRun(runID)
+	}
+	if cancel != nil && (forceCancelCtx || !canceledRemote) {
+		cancel()
+	}
+}
+
+func (l *runLifecycle) shutdown(runtime Runtime) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	if !l.stopped {
+		l.stopped = true
+		close(l.stopCh)
+	}
+	runID := l.runID
+	cancel := l.runCancel
+	l.runID = ""
+	l.runCancel = nil
+	l.mu.Unlock()
+
+	if runtime != nil && runID != "" {
+		runtime.CancelRun(runID)
+	}
+	if cancel != nil {
+		cancel()
+	}
+	l.wg.Wait()
+}
+
+type Model struct {
+	runtime   Runtime
+	events    chan tea.Msg
+	lifecycle *runLifecycle
+
+	state               State
+	viewport            viewport.Model
+	input               textarea.Model
+	pendingImgs         []tool.ContentPart
+	width               int
+	height              int
+	activeRunID         string
+	runSawTerminalError bool
 }
 
 type Runtime interface {
@@ -60,6 +231,10 @@ func NewModel(runtime Runtime) Model {
 }
 
 func NewModelWithState(runtime Runtime, state State) Model {
+	return NewModelWithContextAndState(context.Background(), runtime, state)
+}
+
+func NewModelWithContextAndState(ctx context.Context, runtime Runtime, state State) Model {
 	input := textarea.New()
 	input.Placeholder = "Type a prompt."
 	input.Focus()
@@ -72,14 +247,21 @@ func NewModelWithState(runtime Runtime, state State) Model {
 
 	vp := viewport.New(80, 20)
 	model := Model{
-		runtime:  runtime,
-		events:   make(chan tea.Msg, 128),
-		state:    state,
-		viewport: vp,
-		input:    input,
+		runtime:   runtime,
+		events:    make(chan tea.Msg, 128),
+		lifecycle: newRunLifecycle(ctx),
+		state:     state,
+		viewport:  vp,
+		input:     input,
 	}
 	model.resizeInput()
 	return model
+}
+
+func (m Model) Shutdown() {
+	if m.lifecycle != nil {
+		m.lifecycle.shutdown(m.runtime)
+	}
 }
 
 func applyInputStyles(input *textarea.Model) {
@@ -105,7 +287,8 @@ func Run(ctx context.Context, in io.Reader, out io.Writer, runtime Runtime) erro
 }
 
 func RunWithState(ctx context.Context, in io.Reader, out io.Writer, runtime Runtime, state State) error {
-	model := NewModelWithState(runtime, state)
+	model := NewModelWithContextAndState(ctx, runtime, state)
+	defer model.Shutdown()
 	program := tea.NewProgram(model,
 		tea.WithContext(ctx),
 		tea.WithInput(in),
@@ -118,27 +301,33 @@ func RunWithState(ctx context.Context, in io.Reader, out io.Writer, runtime Runt
 }
 
 func (m Model) Init() tea.Cmd {
-	return tick()
+	if m.activeRunID != "" {
+		return tick()
+	}
+	return nil
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tickMsg:
-		return m, tick()
+		if m.activeRunID != "" {
+			return m, tick()
+		}
+		return m, nil
 	case tea.WindowSizeMsg:
-		m.width = msg.Width
-		m.height = msg.Height
-		m.resizeInput()
-		inputHeight := m.input.Height() + 2
-		m.viewport.Width = msg.Width
-		m.viewport.Height = max(1, msg.Height-inputHeight-2)
-		m.input.SetWidth(max(20, msg.Width-2))
-		m.resizeInput()
+		m.width = max(0, msg.Width)
+		m.height = max(0, msg.Height)
+		m.layout()
 		m.syncViewport()
 		return m, nil
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "ctrl+c":
+			if m.lifecycle != nil {
+				m.lifecycle.cancelActive(m.runtime, m.activeRunID, true)
+			} else if m.runtime != nil && m.activeRunID != "" {
+				m.runtime.CancelRun(m.activeRunID)
+			}
 			return m, tea.Quit
 		case "ctrl+v":
 			if m.activeRunID != "" {
@@ -150,7 +339,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "esc":
 			if m.activeRunID != "" {
-				m.runtime.CancelRun(m.activeRunID)
+				if m.lifecycle != nil {
+					m.lifecycle.cancelActive(m.runtime, m.activeRunID, false)
+				} else if m.runtime != nil {
+					m.runtime.CancelRun(m.activeRunID)
+				}
 				return m, nil
 			}
 			if strings.TrimSpace(m.input.Value()) != "" {
@@ -173,20 +366,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.pendingImgs = nil
 			m.resizeInput()
 			m.syncViewportAtBottom()
-			handle, err := m.runtime.Submit(context.Background(), agent.RunRequest{Prompt: text, Images: images})
+			if m.runtime == nil {
+				return m, sendMsg(runErrMsg{err: fmt.Errorf("runtime not configured")})
+			}
+			m.runSawTerminalError = false
+			handle, err := m.lifecycle.startRun(m.runtime, agent.RunRequest{
+				Prompt:      text,
+				Images:      images,
+				ExpandFiles: true,
+			}, m.events)
 			if err != nil {
 				return m, sendMsg(runErrMsg{err: err})
 			}
 			m.activeRunID = handle.ID
-			go func() {
-				for event := range handle.Events {
-					m.events <- agentEventMsg{event: event}
-				}
-				m.events <- runDoneMsg{result: <-handle.Done}
-			}()
-			return m, waitForAsync(m.events)
+			return m, tea.Batch(waitForAsync(m.events), tick())
 		case "ctrl+l":
-			m.runtime.Reset()
+			if m.activeRunID != "" {
+				return m, nil
+			}
+			if m.runtime != nil {
+				m.runtime.Reset()
+			}
 			m.state = NewState()
 			m.syncViewportAtBottom()
 			return m, nil
@@ -202,15 +402,38 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.viewport, viewportCmd = m.viewport.Update(msg)
 		return m, viewportCmd
 	case agentEventMsg:
+		if msg.event.Kind == agent.EventRunStarted && msg.event.RunID != "" {
+			m.activeRunID = msg.event.RunID
+			if m.lifecycle != nil {
+				m.lifecycle.setRunID(msg.event.RunID)
+			}
+		}
+		if msg.event.Kind == agent.EventRunFailed || msg.event.Kind == agent.EventRunCanceled {
+			m.runSawTerminalError = true
+		}
 		m.state = m.state.Apply(msg.event)
 		m.syncViewport()
 		return m, waitForAsync(m.events)
 	case runDoneMsg:
 		m.activeRunID = ""
+		if m.lifecycle != nil {
+			m.lifecycle.clearRun()
+		}
+		if msg.result.Err != nil && !m.runSawTerminalError {
+			m.state = m.state.Apply(agent.Event{
+				ID:    fmt.Sprintf("run-error-%d", len(m.state.Items)+1),
+				Kind:  agent.EventRunFailed,
+				Error: msg.result.Err.Error(),
+			})
+			m.syncViewport()
+		}
+		m.runSawTerminalError = false
 		return m, nil
 	case runErrMsg:
+		m.activeRunID = ""
+		m.runSawTerminalError = false
 		m.state = m.state.Apply(agent.Event{
-			ID:    "submit-error",
+			ID:    fmt.Sprintf("submit-error-%d", len(m.state.Items)+1),
 			Kind:  agent.EventRunFailed,
 			Error: msg.err.Error(),
 		})
@@ -219,7 +442,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case pasteClipboardResultMsg:
 		if msg.err != nil {
 			m.state = m.state.Apply(agent.Event{
-				ID:    "paste-image-error",
+				ID:    fmt.Sprintf("paste-image-error-%d", len(m.state.Items)+1),
 				Kind:  agent.EventRunFailed,
 				Error: msg.err.Error(),
 			})
@@ -240,7 +463,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) View() string {
-	header := lipgloss.NewStyle().Bold(true).Render(brand.CLIName)
+	headerStyle := lipgloss.NewStyle().Bold(true)
+	footerStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	if m.width > 0 {
+		headerStyle = headerStyle.MaxWidth(m.width)
+		footerStyle = footerStyle.MaxWidth(m.width)
+	}
+	header := headerStyle.Render(brand.CLIName)
 	footerText := "Model: unknown"
 	if m.runtime != nil {
 		footerText = "Model: " + m.runtime.ModelID()
@@ -248,20 +477,44 @@ func (m Model) View() string {
 	if m.activeRunID != "" {
 		footerText += " | " + ActivityIndicator(time.Now())
 	}
-	footer := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render(footerText)
-	inputBox := lipgloss.NewStyle().
+	footer := footerStyle.Render(footerText)
+
+	innerWidth := m.inputInnerWidth()
+	inputContent := renderInputBoxBounded(m.input.View(), m.pendingImgs, m.maxVisiblePendingImages(), innerWidth)
+	inputStyle := lipgloss.NewStyle().
 		Border(lipgloss.NormalBorder()).
 		Foreground(lipgloss.Color("0")).
 		Background(lipgloss.Color("15")).
 		BorderForeground(lipgloss.Color("8")).
-		Padding(0, 1).
-		Render(renderInputBox(m.input.View(), m.pendingImgs))
+		Padding(0, 1)
+	if m.width > 0 {
+		inputStyle = inputStyle.MaxWidth(m.width)
+	}
+	inputBox := inputStyle.Render(inputContent)
 	return lipgloss.JoinVertical(lipgloss.Left,
 		header,
 		m.viewport.View(),
 		inputBox,
 		footer,
 	)
+}
+
+func (m *Model) layout() {
+	if m.width > 0 {
+		m.viewport.Width = m.width
+		m.input.SetWidth(m.inputInnerWidth())
+	} else {
+		m.viewport.Width = 0
+	}
+	m.resizeInput()
+}
+
+func (m Model) inputInnerWidth() int {
+	if m.width <= 0 {
+		return m.input.Width()
+	}
+	// NormalBorder adds 2 columns and Padding(0, 1) adds 2 columns.
+	return max(1, m.width-4)
 }
 
 func (m *Model) syncViewport() {
@@ -273,7 +526,7 @@ func (m *Model) syncViewportAtBottom() {
 }
 
 func (m *Model) syncViewportWithFollow(followBottom bool) {
-	if m.viewport.Width == 0 {
+	if m.viewport.Width <= 0 {
 		return
 	}
 	lines := make([]string, 0, len(m.state.Items))
@@ -287,15 +540,45 @@ func (m *Model) syncViewportWithFollow(followBottom bool) {
 }
 
 func (m *Model) resizeInput() {
-	lines := wrappedInputLineCount(m.input)
-	lines += len(m.pendingImgs)
-	if lines < 1 {
-		lines = 1
+	textLines := wrappedInputLineCount(m.input)
+	if textLines < 1 {
+		textLines = 1
 	}
-	if maxLines := m.maxInputLines(); maxLines > 0 && lines > maxLines {
-		lines = maxLines
+	visibleImages := m.visiblePendingImages()
+	if maxTotal := m.maxInputLines(); maxTotal > 0 {
+		maxTextLines := max(1, maxTotal-visibleImages)
+		if textLines > maxTextLines {
+			textLines = maxTextLines
+		}
 	}
-	m.input.SetHeight(lines)
+	m.input.SetHeight(textLines)
+	if m.height > 0 {
+		inputBoxHeight := m.input.Height() + visibleImages + 2
+		m.viewport.Height = max(1, m.height-inputBoxHeight-2)
+	}
+}
+
+func (m Model) maxVisiblePendingImages() int {
+	if len(m.pendingImgs) == 0 {
+		return 0
+	}
+	maxTotal := m.maxInputLines()
+	if maxTotal <= 0 {
+		return len(m.pendingImgs)
+	}
+	// Reserve at least 1 line for the text input itself.
+	avail := maxTotal - 1
+	if avail < 0 {
+		return 0
+	}
+	if len(m.pendingImgs) <= avail {
+		return len(m.pendingImgs)
+	}
+	return avail
+}
+
+func (m Model) visiblePendingImages() int {
+	return m.maxVisiblePendingImages()
 }
 
 func wrappedInputLineCount(input textarea.Model) int {
@@ -326,7 +609,7 @@ func (m Model) maxInputLines() int {
 	if m.height <= 0 {
 		return 0
 	}
-	// header + viewport + input border + footer
+	// header (1) + min viewport (1) + input border (2) + footer (1) = 5 lines
 	maxLines := m.height - 5
 	if maxLines < 1 {
 		return 1
@@ -335,19 +618,37 @@ func (m Model) maxInputLines() int {
 }
 
 func renderInputBox(input string, images []tool.ContentPart) string {
-	if len(images) == 0 {
+	return renderInputBoxBounded(input, images, len(images), 0)
+}
+
+func renderInputBoxBounded(input string, images []tool.ContentPart, maxImageLines int, maxWidth int) string {
+	if len(images) == 0 || maxImageLines <= 0 {
 		return input
 	}
 	parts := []string{input}
-	for i, image := range images {
-		label := fmt.Sprintf("[Image #%d] %s", i+1, image.MIMEType)
-		parts = append(parts, lipgloss.NewStyle().Foreground(lipgloss.Color("14")).Render(label))
+	style := lipgloss.NewStyle().Foreground(lipgloss.Color("14"))
+	if maxWidth > 0 {
+		style = style.MaxWidth(maxWidth)
 	}
+	if len(images) <= maxImageLines {
+		for i, image := range images {
+			label := fmt.Sprintf("[Image #%d] %s", i+1, image.MIMEType)
+			parts = append(parts, style.Render(label))
+		}
+		return strings.Join(parts, "\n")
+	}
+	shown := maxImageLines - 1
+	for i := range shown {
+		label := fmt.Sprintf("[Image #%d] %s", i+1, images[i].MIMEType)
+		parts = append(parts, style.Render(label))
+	}
+	remaining := len(images) - shown
+	parts = append(parts, style.Render(fmt.Sprintf("[+%d more images]", remaining)))
 	return strings.Join(parts, "\n")
 }
 
 func renderItem(item Item, width int) string {
-	contentWidth := max(12, width)
+	contentWidth := max(1, width)
 	switch item.Kind {
 	case ItemUser:
 		return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("12")).Width(contentWidth).Render("> " + item.Text)

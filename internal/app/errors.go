@@ -1,6 +1,9 @@
 package app
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 type Error struct {
 	Kind string
@@ -18,6 +21,10 @@ func (e *Error) Unwrap() error {
 func wrapError(kind string, err error) error {
 	if err == nil {
 		return nil
+	}
+	var existing *Error
+	if errors.As(err, &existing) {
+		return err
 	}
 	return &Error{Kind: kind, Err: err}
 }

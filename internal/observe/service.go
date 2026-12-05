@@ -43,12 +43,28 @@ func (s *Session) Submit(ctx context.Context, req engine.RunRequest) (engine.Run
 	}
 	s.hub.StartRun(run.ID, req.Prompt)
 	events := make(chan engine.Event, 32)
+	var doneCh <-chan struct{}
+	if ctx != nil {
+		doneCh = ctx.Done()
+	}
 	go func() {
 		defer close(events)
 		defer s.hub.FinishSubscribers(run.ID)
+		forward := true
 		for event := range run.Events {
 			s.hub.Publish(event)
-			events <- event
+			if !forward {
+				continue
+			}
+			if ctx != nil && ctx.Err() != nil {
+				forward = false
+				continue
+			}
+			select {
+			case events <- event:
+			case <-doneCh:
+				forward = false
+			}
 		}
 	}()
 	return engine.Run{

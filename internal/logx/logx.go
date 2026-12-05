@@ -18,18 +18,46 @@ type Config struct {
 
 type contextKey struct{}
 
+type lockedFileWriter struct {
+	mu     sync.Mutex
+	file   io.WriteCloser
+	closed bool
+}
+
+func (w *lockedFileWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed || w.file == nil {
+		return len(p), nil
+	}
+	return w.file.Write(p)
+}
+
+func (w *lockedFileWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed || w.file == nil {
+		return nil
+	}
+	w.closed = true
+	err := w.file.Close()
+	w.file = nil
+	return err
+}
+
 type state struct {
 	mu     sync.RWMutex
 	logger zerolog.Logger
-	file   io.Closer
+	writer *lockedFileWriter
 	path   string
+	gen    uint64
 }
 
 var global = &state{logger: zerolog.Nop()}
 
 func Configure(cfg Config) (func() error, error) {
 	logger := zerolog.Nop()
-	var file io.Closer
+	var writer *lockedFileWriter
 	path := strings.TrimSpace(cfg.Path)
 	if path != "" {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -44,18 +72,20 @@ func Configure(cfg Config) (func() error, error) {
 			_ = handle.Close()
 			return nil, err
 		}
-		logger = zerolog.New(handle).
+		writer = &lockedFileWriter{file: handle}
+		logger = zerolog.New(writer).
 			Level(level).
 			With().
 			Timestamp().
 			Str("service", "fritz").
 			Logger()
-		file = handle
 	}
 
 	global.mu.Lock()
-	old := global.file
-	global.file = file
+	old := global.writer
+	global.gen++
+	gen := global.gen
+	global.writer = writer
 	global.logger = logger
 	global.path = path
 	global.mu.Unlock()
@@ -65,15 +95,16 @@ func Configure(cfg Config) (func() error, error) {
 
 	return func() error {
 		global.mu.Lock()
-		defer global.mu.Unlock()
-		if global.file == nil {
+		if global.gen == gen {
+			global.writer = nil
+			global.logger = zerolog.Nop()
+			global.path = ""
+		}
+		global.mu.Unlock()
+		if writer == nil {
 			return nil
 		}
-		err := global.file.Close()
-		global.file = nil
-		global.logger = zerolog.Nop()
-		global.path = ""
-		return err
+		return writer.Close()
 	}, nil
 }
 
