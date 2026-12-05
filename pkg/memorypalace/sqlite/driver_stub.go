@@ -9,5 +9,5 @@ import (
 )
 
 func ensureDriver() error {
-	return fmt.Errorf("%w: sqlite adapter requires cgo", memorypalace.ErrVectorUnsupported)
+	return fmt.Errorf("%w: sqlite adapter requires cgo", memorypalace.ErrDriverUnsupported)
 }

@@ -1,3 +1,8 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# dependencies = []
+# ///
+
 from __future__ import annotations
 
 import tempfile
@@ -43,3 +48,14 @@ def test_write_outputs() -> None:
 
         assert (out_dir / "default_system_prompt_template.md").read_text(encoding="utf-8") == "hello\n"
         assert "system-prompt.ts" in (out_dir / "sources.json").read_text(encoding="utf-8")
+
+
+def main() -> int:
+    test_extract_default_prompt_template()
+    test_write_outputs()
+    print("ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

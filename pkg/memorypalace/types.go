@@ -114,6 +114,7 @@ type SearchFilter struct {
 type SearchRequest struct {
 	Query       string
 	QueryVector []float32
+	Embedder    string
 	Limit       int
 	Mode        SearchMode
 	Filter      SearchFilter
@@ -127,8 +128,9 @@ type SearchHit struct {
 }
 
 type IndexRecord struct {
-	Chunk  Chunk
-	Vector []float32
+	Chunk    Chunk
+	Vector   []float32
+	Embedder string
 }
 
 type Capabilities struct {
