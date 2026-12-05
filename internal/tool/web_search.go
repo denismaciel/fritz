@@ -6,12 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
+	"time"
+
+	"fritz/internal/httpx"
 )
 
-const webSearchModelID = "gemini-2.5-flash"
+const (
+	webSearchModelID          = "gemini-2.5-flash"
+	defaultWebSearchTimeout   = 45 * time.Second
+	maxWebSearchResponseBytes = 4 << 20 // 4 MiB
+)
 
 type WebSearcher interface {
 	Search(ctx context.Context, query string) (WebSearchResult, error)
@@ -42,7 +48,7 @@ func NewWebSearchTool(apiKey string, endpoint string) Tool {
 		searcher: geminiWebSearcher{
 			apiKey:     strings.TrimSpace(apiKey),
 			endpoint:   strings.TrimRight(strings.TrimSpace(endpoint), "/"),
-			httpClient: http.DefaultClient,
+			httpClient: httpx.NewClient(defaultWebSearchTimeout),
 		},
 	}
 }
@@ -120,8 +126,9 @@ func (s geminiWebSearcher) Search(ctx context.Context, query string) (WebSearchR
 	if endpoint == "" {
 		endpoint = "https://generativelanguage.googleapis.com"
 	}
-	if s.httpClient == nil {
-		s.httpClient = http.DefaultClient
+	httpClient := s.httpClient
+	if httpClient == nil {
+		httpClient = httpx.NewClient(defaultWebSearchTimeout)
 	}
 	payload := map[string]any{
 		"contents": []map[string]any{
@@ -146,20 +153,28 @@ func (s geminiWebSearcher) Search(ctx context.Context, query string) (WebSearchR
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("x-goog-api-key", s.apiKey)
-	resp, err := s.httpClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return WebSearchResult{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		data, _ := io.ReadAll(resp.Body)
-		return WebSearchResult{}, fmt.Errorf("gemini web search failed: %s", strings.TrimSpace(string(data)))
+		snippet := httpx.ReadErrorSnippet(resp.Body, httpx.DefaultErrorBodyLimit)
+		if snippet != "" {
+			return WebSearchResult{}, fmt.Errorf("gemini web search failed (status %d): %s", resp.StatusCode, snippet)
+		}
+		return WebSearchResult{}, fmt.Errorf("gemini web search failed (status %d)", resp.StatusCode)
+	}
+	data, err := httpx.ReadAllLimited(resp.Body, maxWebSearchResponseBytes)
+	if err != nil {
+		return WebSearchResult{}, fmt.Errorf("gemini web search response read failed: %w", err)
 	}
 	var payloadResp struct {
 		Candidates []struct {
 			Content struct {
 				Parts []struct {
-					Text string `json:"text"`
+					Text    string `json:"text"`
+					Thought bool   `json:"thought"`
 				} `json:"parts"`
 			} `json:"content"`
 			GroundingMetadata struct {
@@ -172,7 +187,7 @@ func (s geminiWebSearcher) Search(ctx context.Context, query string) (WebSearchR
 			} `json:"groundingMetadata"`
 		} `json:"candidates"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payloadResp); err != nil {
+	if err := json.Unmarshal(data, &payloadResp); err != nil {
 		return WebSearchResult{}, err
 	}
 	var out strings.Builder
@@ -180,6 +195,9 @@ func (s geminiWebSearcher) Search(ctx context.Context, query string) (WebSearchR
 	var sources []WebSearchSource
 	for _, candidate := range payloadResp.Candidates {
 		for _, part := range candidate.Content.Parts {
+			if part.Thought {
+				continue
+			}
 			out.WriteString(part.Text)
 		}
 		for _, chunk := range candidate.GroundingMetadata.GroundingChunks {

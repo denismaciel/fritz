@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -160,5 +162,241 @@ func TestDecodeSSEReturnsNestedCodexError(t *testing.T) {
 	_, err := decodeSSE(strings.NewReader(body), nil)
 	if err == nil || err.Error() != "codex error: internal failure" {
 		t.Fatalf("decodeSSE() error = %v", err)
+	}
+}
+
+func TestNewClientUsesBoundedStreamingHTTPClient(t *testing.T) {
+	client := NewClient(func(context.Context) (provider.RequestAuth, error) {
+		return provider.RequestAuth{}, nil
+	})
+	if client.httpClient == nil {
+		t.Fatal("httpClient is nil")
+	}
+	if client.httpClient == http.DefaultClient {
+		t.Fatal("httpClient must not be http.DefaultClient")
+	}
+	if client.httpClient.CheckRedirect == nil {
+		t.Fatal("expected CheckRedirect to be configured")
+	}
+}
+
+func TestClientHTTPErrorIncludesStatusCode(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+
+	client := NewClient(func(context.Context) (provider.RequestAuth, error) {
+		return provider.RequestAuth{BearerToken: "tok", AccountID: "acct"}, nil
+	}, WithEndpoint(server.URL), WithHTTPClient(server.Client()))
+
+	_, err := client.Generate(context.Background(), model.Request{
+		Messages: []model.Message{model.TextMessage(model.UserRole, "hi")},
+	})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "429 Too Many Requests") || !strings.Contains(err.Error(), "rate limit exceeded") {
+		t.Fatalf("error = %v, want HTTP status and body", err)
+	}
+}
+
+func TestBuildToolOutputPreservesReadToolImageAndMultipleImagesAndError(t *testing.T) {
+	// BUG-26 repro: read a real PNG via tool.NewReadTool and pass result to buildToolOutput.
+	dir := t.TempDir()
+	// Minimal valid PNG signature + header bytes recognized by detectSupportedImageMimeType.
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R'}
+	imgPath := filepath.Join(dir, "sample.png")
+	if err := os.WriteFile(imgPath, pngBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+
+	readTool := tool.NewReadTool(dir, 0)
+	res, err := readTool.Run(context.Background(), tool.Call{
+		ID:   "call-img",
+		Name: "read",
+		Args: map[string]any{"path": "sample.png"},
+	})
+	if err != nil {
+		t.Fatalf("readTool.Run() error = %v", err)
+	}
+
+	output := buildToolOutput(res)
+	items, ok := output.([]map[string]any)
+	if !ok {
+		t.Fatalf("buildToolOutput(read PNG) = %T (%#v), want []map[string]any", output, output)
+	}
+	if len(items) != 2 {
+		t.Fatalf("len(items) = %d, want 2: %#v", len(items), items)
+	}
+	if items[0]["type"] != "input_text" || !strings.Contains(items[0]["text"].(string), "image/png") {
+		t.Fatalf("items[0] = %#v", items[0])
+	}
+	if items[1]["type"] != "input_image" || !strings.HasPrefix(items[1]["image_url"].(string), "data:image/png;base64,") {
+		t.Fatalf("items[1] = %#v", items[1])
+	}
+
+	// Multiple images + IsError preserved.
+	multi := buildToolOutput(tool.Result{
+		CallID:  "call-multi",
+		Name:    "inspect",
+		IsError: true,
+		Parts: []tool.ContentPart{
+			tool.TextPart("partial capture"),
+			tool.ImagePart("image/png", "Zm9v"),
+			tool.ImagePart("image/jpeg", "YmFy"),
+		},
+	})
+	multiItems, ok := multi.([]map[string]any)
+	if !ok || len(multiItems) != 3 {
+		t.Fatalf("multi output = %#v", multi)
+	}
+	if !strings.HasPrefix(multiItems[0]["text"].(string), "Error: ") {
+		t.Fatalf("expected error prefix in multiItems[0]: %#v", multiItems[0])
+	}
+	if multiItems[1]["type"] != "input_image" || multiItems[2]["type"] != "input_image" {
+		t.Fatalf("expected two input_image entries: %#v", multiItems)
+	}
+
+	// Text-only error result preserves IsError.
+	errText := buildToolOutput(tool.Result{
+		CallID:  "call-err",
+		Name:    "bash",
+		IsError: true,
+		Parts:   []tool.ContentPart{tool.TextPart("exit status 1")},
+	})
+	if s, ok := errText.(string); !ok || !strings.HasPrefix(s, "Error: ") {
+		t.Fatalf("errText = %#v, want Error: prefix", errText)
+	}
+}
+
+func TestBuildInputPreservesAssistantTextOrderAndSerializesNilArgsAsEmptyObject(t *testing.T) {
+	// BUG-55 repro: assistant preamble text before function_call + nil Args.
+	input := buildInput([]model.Message{
+		{
+			Role: model.ModelRole,
+			Parts: []model.Part{
+				{Text: "Checking the directory first."},
+				{ToolCall: &tool.Call{ID: "c1", Name: "ls", Args: nil}},
+			},
+		},
+	})
+
+	if len(input) != 2 {
+		t.Fatalf("len(input) = %d, want 2: %#v", len(input), input)
+	}
+	first, _ := input[0].(map[string]any)
+	second, _ := input[1].(map[string]any)
+	if first["type"] != "message" || first["role"] != "assistant" {
+		t.Fatalf("input[0] = %#v, want assistant message BEFORE function_call", first)
+	}
+	if second["type"] != "function_call" || second["name"] != "ls" {
+		t.Fatalf("input[1] = %#v, want function_call AFTER assistant message", second)
+	}
+	if second["arguments"] != "{}" {
+		t.Fatalf("arguments = %q, want {}", second["arguments"])
+	}
+}
+
+func TestDecodeSSEInterleavedParallelToolCalls(t *testing.T) {
+	// BUG-27 repro: interleaved parallel tool calls keyed by item_id and output_index.
+	body := strings.Join([]string{
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call-1","name":"read","arguments":""}}`,
+		"",
+		`data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_2","call_id":"call-2","name":"grep","arguments":""}}`,
+		"",
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\"path\":"}`,
+		"",
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_2","output_index":1,"delta":"{\"pattern\":"}`,
+		"",
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"\"README.md\"}"}`,
+		"",
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_2","output_index":1,"delta":"\"BUG-27\"}"}`,
+		"",
+		`data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_2","call_id":"call-2","name":"grep"}}`,
+		"",
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call-1","name":"read"}}`,
+		"",
+		`data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":120,"input_tokens_details":{"cached_tokens":40},"output_tokens":55,"output_tokens_details":{"reasoning_tokens":15}}}}`,
+		"",
+	}, "\n")
+
+	resp, err := decodeSSE(strings.NewReader(body), nil)
+	if err != nil {
+		t.Fatalf("decodeSSE() error = %v", err)
+	}
+	if len(resp.ToolCalls) != 2 {
+		t.Fatalf("len(ToolCalls) = %d, want 2: %#v", len(resp.ToolCalls), resp.ToolCalls)
+	}
+	byID := map[string]tool.Call{}
+	for _, tc := range resp.ToolCalls {
+		byID[tc.ID] = tc
+	}
+	if byID["call-1"].Name != "read" || byID["call-1"].Args["path"] != "README.md" {
+		t.Fatalf("call-1 = %#v", byID["call-1"])
+	}
+	if byID["call-2"].Name != "grep" || byID["call-2"].Args["pattern"] != "BUG-27" {
+		t.Fatalf("call-2 = %#v", byID["call-2"])
+	}
+	if resp.Usage == nil {
+		t.Fatal("expected Usage to be populated")
+	}
+	if resp.Usage.InputTokens != 120 || resp.Usage.OutputTokens != 55 || resp.Usage.ReasoningTokens != 15 || resp.Usage.CachedInputTokens != 40 {
+		t.Fatalf("Usage = %#v", resp.Usage)
+	}
+}
+
+func TestDecodeSSERejectsMalformedToolJSON(t *testing.T) {
+	body := strings.Join([]string{
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call-1","name":"read","arguments":"{\"path\":"}}`,
+		"",
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call-1","name":"read"}}`,
+		"",
+		`data: {"type":"response.completed","response":{"status":"completed"}}`,
+		"",
+	}, "\n")
+
+	if _, err := decodeSSE(strings.NewReader(body), nil); err == nil {
+		t.Fatal("expected error for malformed tool JSON")
+	}
+}
+
+func TestDecodeSSERejectsTruncatedStreamWithoutCompletion(t *testing.T) {
+	body := strings.Join([]string{
+		`data: {"type":"response.output_item.added","item":{"type":"message"}}`,
+		"",
+		`data: {"type":"response.output_text.delta","delta":"partial text"}`,
+		"",
+	}, "\n")
+
+	if _, err := decodeSSE(strings.NewReader(body), nil); err == nil {
+		t.Fatal("expected error for truncated SSE stream without response.completed")
+	}
+}
+
+func TestDecodeSSERejectsIncompleteResponseEvent(t *testing.T) {
+	body := strings.Join([]string{
+		`data: {"type":"response.output_text.delta","delta":"partial"}`,
+		"",
+		`data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`,
+		"",
+	}, "\n")
+
+	_, err := decodeSSE(strings.NewReader(body), nil)
+	if err == nil || !strings.Contains(err.Error(), "max_output_tokens") {
+		t.Fatalf("decodeSSE() error = %v, want incomplete reason", err)
+	}
+}
+
+func TestDecodeSSERejectsUnfinishedToolCallAtCompletion(t *testing.T) {
+	body := strings.Join([]string{
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call-1","name":"read","arguments":"{\"path\":\"a\"}"}}`,
+		"",
+		`data: {"type":"response.completed","response":{"status":"completed"}}`,
+		"",
+	}, "\n")
+
+	if _, err := decodeSSE(strings.NewReader(body), nil); err == nil {
+		t.Fatal("expected error for unfinished tool call")
 	}
 }
